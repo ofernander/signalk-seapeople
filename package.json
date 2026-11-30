@@ -17,11 +17,15 @@
   "signalk-plugin-enabled-by-default": false,
   "signalk": {
     "displayName": "SignalK-SeaPeople",
-    "appIcon": "./icon-128.png"
+    "appIcon": "./assets/icon-128.png",
+    "screenshots": [
+      "./assets/screenshots/main.png"
+    ]
   },
   "files": [
     "plugin/",
     "public/",
+    "assets/",
     "test/"
   ],
   "author": {
