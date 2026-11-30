@@ -26,7 +26,8 @@
     "plugin/",
     "public/",
     "assets/",
-    "test/"
+    "test/",
+    "CHANGELOG.md"
   ],
   "author": {
     "name": "Oliver Fernander"
