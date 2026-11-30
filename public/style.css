@@ -37,30 +37,41 @@ main {
 
 /* --- Header ----------------------------------------------------------------- */
 
+/* One row: logo left, title centred, status right. Equal 1fr side columns
+   keep the title centred on the page whatever the status text's width. */
 header {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   margin-bottom: 20px;
 }
-.logo { width: 52px; height: 52px; flex: none; }
-.titles { flex: 1; min-width: 0; }
+.logo { width: 52px; height: 52px; justify-self: start; }
 h1 {
   font-family: var(--serif);
   font-weight: 400;
   font-size: 1.7rem;
   margin: 0;
   line-height: 1.15;
+  text-align: center;
+  white-space: nowrap;
 }
 
 .phase {
+  justify-self: end;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin-top: 4px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
   color: var(--muted);
-  font-size: 1rem;
+  font-size: 0.95rem;
+  white-space: nowrap;
 }
+.phase-detail { text-align: right; margin: -12px 0 16px; }
+.phase-detail:empty { display: none; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--idle); }
 .phase[data-phase="in_trip"] { color: var(--text); }
 .phase[data-phase="in_trip"] .dot { background: var(--teal-bright); box-shadow: 0 0 0 4px rgba(95, 179, 187, 0.18); }
@@ -219,6 +230,11 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }
 
 @media (max-width: 520px) {
+  header { gap: 8px; }
+  .logo { width: 38px; height: 38px; }
+  h1 { font-size: 1.2rem; }
+  .phase { font-size: 0.8rem; padding: 4px 9px; gap: 6px; }
+  .phase-detail { text-align: center; }
   .tiles { gap: 8px; }
   .tile { padding: 10px 12px 12px; }
   .tile .value { font-size: 1.45rem; }

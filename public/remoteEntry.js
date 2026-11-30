@@ -50,7 +50,7 @@
   function AppPanel() {
     return React.createElement('iframe', {
       src: PAGE_URL,
-      title: 'SeaPeople Tracker',
+      title: 'SignalK-SeaPeople',
       style: { display: 'block', width: '100%', height: FRAME_HEIGHT, border: 0 }
     });
   }

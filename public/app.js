@@ -1,5 +1,5 @@
 /*
- * SeaPeople Tracker webapp. Plain JS, no build step.
+ * SignalK-SeaPeople webapp. Plain JS, no build step.
  *
  * Talks only to the plugin's own REST API (plugin/lib/routes.js), mounted by
  * SignalK at /plugins/signalk-seapeople. Polls GET /api/state every 5s.
@@ -13,13 +13,14 @@
   const API = '/plugins/signalk-seapeople/api';
   const POLL_MS = 5000;
 
+  // Short labels for the header status pill; the detail line below explains.
   const PHASES = {
-    unknown: 'Connecting to SeaPeople…',
+    unknown: 'Connecting…',
     idle: 'Idle',
-    starting: 'Starting trip…',
+    starting: 'Starting…',
     in_trip: 'In trip',
-    ending: 'Ending trip…',
-    other_device: 'Another device is tracking'
+    ending: 'Ending…',
+    other_device: 'Other device'
   };
 
   const OUTCOMES = {
@@ -238,7 +239,9 @@
       case 'ending':
         return s.seapeople.online === false ? 'SeaPeople is unreachable — will retry.' : '';
       case 'other_device':
-        return 'The plugin will not send positions until that trip ends.';
+        return 'Another device is tracking on SeaPeople. No positions are sent until that trip ends.';
+      case 'unknown':
+        return 'Connecting to SeaPeople…';
       default:
         return '';
     }
