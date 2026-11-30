@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SeaPeople Tracker</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>SeaPeople Tracker</h1>
+      <div id="phase" class="phase" data-phase="unknown">
+        <span class="dot"></span><span id="phase-text">Connecting…</span>
+      </div>
+      <p id="phase-detail" class="detail"></p>
+    </header>
+
+    <div id="message" class="message" hidden></div>
+
+    <section class="controls">
+      <button id="btn-start" class="btn primary" type="button">Start trip</button>
+      <button id="btn-stop" class="btn danger" type="button">Stop trip</button>
+      <label class="toggle">
+        <input id="auto" type="checkbox">
+        <span class="track"><span class="knob"></span></span>
+        <span class="toggle-label">Auto</span>
+      </label>
+    </section>
+    <p id="auto-detail" class="detail center"></p>
+
+    <section id="stop-panel" class="card stop-panel" hidden>
+      <h2>End this trip</h2>
+      <p class="detail">Save it to your SeaPeople logbook, or discard it.</p>
+      <div class="stop-choices">
+        <button class="btn" type="button" data-save="true" data-visibility="private">Save · Private</button>
+        <button class="btn" type="button" data-save="true" data-visibility="following">Save · Following</button>
+        <button class="btn" type="button" data-save="true" data-visibility="everyone">Save · Everyone</button>
+        <button class="btn danger-outline" type="button" data-save="false">Discard</button>
+      </div>
+      <button id="stop-cancel" class="btn link" type="button">Cancel</button>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>Now</h2>
+        <dl>
+          <dt>Speed</dt><dd id="now-sog">—</dd>
+          <dt>Course</dt><dd id="now-cog">—</dd>
+          <dt>Motion</dt><dd id="now-motion">—</dd>
+          <dt>Position</dt><dd id="now-pos">—</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>This trip</h2>
+        <dl>
+          <dt>Started</dt><dd id="trip-since">—</dd>
+          <dt>Duration</dt><dd id="trip-duration">—</dd>
+          <dt>Distance</dt><dd id="trip-distance">—</dd>
+          <dt>Points sent</dt><dd id="trip-points">—</dd>
+          <dt>Stored by SeaPeople</dt><dd id="trip-stored">—</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>SeaPeople</h2>
+        <dl>
+          <dt>Connection</dt><dd id="sp-online">—</dd>
+          <dt>Map</dt><dd id="sp-visibility">—</dd>
+          <dt>Last sent</dt><dd id="up-last">—</dd>
+          <dt>Pending</dt><dd id="up-pending">—</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>History</h2>
+        <dl>
+          <dt>Last trip</dt><dd id="last-trip">—</dd>
+          <dt>Trips saved</dt><dd id="tot-saved">—</dd>
+          <dt>Trips discarded</dt><dd id="tot-discarded">—</dd>
+          <dt>Points sent</dt><dd id="tot-points">—</dd>
+        </dl>
+      </div>
+    </section>
+
+    <details class="card settings">
+      <summary><h2>Settings</h2></summary>
+      <form id="settings-form" novalidate>
+        <div id="settings-fields"></div>
+        <p id="settings-errors" class="errors" hidden></p>
+        <div class="form-actions">
+          <button id="settings-reset" class="btn link" type="button">Revert</button>
+          <button class="btn primary" type="submit">Save settings</button>
+        </div>
+        <p class="detail">Changing settings needs a SignalK admin login. The API key is set in the SignalK plugin config.</p>
+      </form>
+    </details>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

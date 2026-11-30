@@ -1,7 +1,7 @@
 {
   "name": "signalk-seapeople",
   "version": "0.1.0",
-  "description": "SignalK plugin that publishes vessel position to SeaPeople via the SeaPeople Tracking API",
+  "description": "SignalK plugin and webapp that publishes vessel trips to SeaPeople via the SeaPeople Tracking API",
   "main": "plugin/index.js",
   "engines": {
     "node": ">=22.5.0"
@@ -11,6 +11,7 @@
   },
   "keywords": [
     "signalk-node-server-plugin",
+    "signalk-webapp",
     "signalk-category-utility"
   ],
   "signalk-plugin-enabled-by-default": false,
@@ -19,6 +20,7 @@
   },
   "files": [
     "plugin/",
+    "public/",
     "assets/",
     "test/"
   ],

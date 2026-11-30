@@ -1,0 +1,391 @@
+/*
+ * SeaPeople Tracker webapp. Plain JS, no build step.
+ *
+ * Talks only to the plugin's own REST API (plugin/lib/routes.js), mounted by
+ * SignalK at /plugins/signalk-seapeople. Polls GET /api/state every 5s.
+ * Requests use the browser's SignalK login cookie (same origin).
+ *
+ * All server-provided text is written with textContent, never innerHTML.
+ */
+(function () {
+  'use strict';
+
+  const API = '/plugins/signalk-seapeople/api';
+  const POLL_MS = 5000;
+
+  const PHASES = {
+    unknown: 'Connecting to SeaPeople…',
+    idle: 'Idle',
+    starting: 'Starting trip…',
+    in_trip: 'In trip',
+    ending: 'Ending trip…',
+    other_device: 'Another device is tracking'
+  };
+
+  const OUTCOMES = {
+    saved: 'saved',
+    discarded: 'discarded',
+    too_short: 'too short — discarded',
+    cancelled: 'cancelled',
+    ended_elsewhere: 'ended in the SeaPeople app'
+  };
+
+  // Settings form layout. Ranges mirror plugin/lib/settings.js for input hints;
+  // the server validates and its error messages are shown as-is.
+  const FIELDS = [
+    { key: 'interval', label: 'Report interval', unit: 's', type: 'number', min: 10, max: 3600, hint: 'How often a position is sent during a trip.' },
+    { key: 'minSpeed', label: 'Moving speed', unit: 'kn', type: 'number', min: 0, max: 20, step: 0.1, hint: 'At or above this speed the boat counts as moving.' },
+    { key: 'tripStartDelay', label: 'Auto start after moving for', unit: 'min', type: 'number', min: 0, max: 60, hint: 'Auto starts a trip once the boat has been moving this long.' },
+    { key: 'tripEndDelay', label: 'Auto end after stopped for', unit: 'min', type: 'number', min: 1, max: 1440, hint: 'Auto ends the trip once the boat has been stopped this long.' },
+    { key: 'turnBoost', label: 'Extra points in turns', type: 'checkbox', hint: 'Send an extra point when course changes sharply while moving.' },
+    { key: 'turnThreshold', label: 'Turn sensitivity', unit: '°', type: 'number', min: 1, max: 180, hint: 'Course change that counts as a turn.' },
+    { key: 'offlineBuffer', label: 'Store positions while offline', type: 'checkbox', hint: 'Keep positions while SeaPeople is unreachable and send them later.' },
+    { key: 'saveTrip', label: 'Auto: save ended trips', type: 'checkbox', hint: 'When Auto ends a trip, save it to the logbook (unchecked discards it).' },
+    { key: 'tripVisibility', label: 'Default trip visibility', type: 'select', options: [['private', 'Private'], ['following', 'Following'], ['everyone', 'Everyone']], hint: 'Who sees trips saved by Auto. Also highlighted when you press Stop.' }
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  let state = null;
+  let busy = false;          // a button request is in flight
+  let formDirty = false;     // user is editing settings; don't overwrite
+  let pollTimer = null;
+  let commandMessage = null; // { text, kind, until } — survives the refresh after a button press
+
+  /** Show a message from a button or form action for a few seconds. */
+  function flash(text, kind, ms = 8000) {
+    commandMessage = { text, kind, until: Date.now() + ms };
+    showMessage(text, kind);
+  }
+
+  // --- API -------------------------------------------------------------------
+
+  async function api(method, path, body) {
+    let res;
+    try {
+      res = await fetch(API + path, {
+        method,
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        credentials: 'same-origin'
+      });
+    } catch {
+      return { ok: false, status: 0, data: { message: 'Cannot reach the SignalK server.' } };
+    }
+    let data = null;
+    try { data = await res.json(); } catch { /* non-JSON (e.g. login page) */ }
+    return { ok: res.ok, status: res.status, data: data || {} };
+  }
+
+  /** Human message for a failed request. */
+  function failureText(r) {
+    if (r.status === 401 || r.status === 403) {
+      return 'Not allowed — log in to SignalK (Login in the SignalK admin UI) with a user that has the needed access.';
+    }
+    if (r.data && r.data.errors) return r.data.errors.map(labelError).join('; ');
+    if (r.data && r.data.message) return r.data.message;
+    return `Request failed (HTTP ${r.status}).`;
+  }
+
+  /** Server errors start with the setting key ("tripEndDelay must be …"); show its label. */
+  function labelError(text) {
+    const f = FIELDS.find((x) => text.startsWith(`${x.key} `));
+    return f ? `${f.label}${f.unit ? ` (${f.unit})` : ''}${text.slice(f.key.length)}` : text;
+  }
+
+  // --- Polling ---------------------------------------------------------------
+
+  async function refresh() {
+    const r = await api('GET', '/state');
+    if (r.ok) {
+      state = r.data;
+      render();
+      if (!formDirty) fillForm(state.settings);
+    } else {
+      state = null;
+      renderUnavailable(failureText(r));
+    }
+  }
+
+  function startPolling() {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(refresh, POLL_MS);
+  }
+
+  // --- Rendering ---------------------------------------------------------------
+
+  function setText(id, text) {
+    $(id).textContent = text === null || text === undefined || text === '' ? '—' : String(text);
+  }
+
+  function showMessage(text, kind) {
+    const el = $('message');
+    if (!text) { el.hidden = true; return; }
+    el.textContent = text;
+    el.className = `message${kind === 'info' ? ' info' : ''}`;
+    el.hidden = false;
+  }
+
+  function renderUnavailable(text) {
+    $('phase').dataset.phase = 'error';
+    $('phase-text').textContent = 'Unavailable';
+    $('phase-detail').textContent = '';
+    showMessage(text);
+    $('btn-start').disabled = true;
+    $('btn-stop').disabled = true;
+    $('auto').disabled = true;
+  }
+
+  function render() {
+    const s = state;
+    const sp = s.seapeople;
+
+    // Header
+    $('phase').dataset.phase = s.phase;
+    $('phase-text').textContent = PHASES[s.phase] || s.phase;
+    $('phase-detail').textContent = phaseDetail(s);
+
+    // Problems that need the user
+    const cm = commandMessage && Date.now() < commandMessage.until ? commandMessage : null;
+    if (sp.authError) showMessage(sp.authError);
+    else if (cm) showMessage(cm.text, cm.kind);
+    else if (s.notice) showMessage(s.notice.message, 'info');
+    else if (!s.position.hasFix) showMessage('Waiting for a GPS position from SignalK.', 'info');
+    else showMessage(null);
+
+    // Controls
+    const inTrip = s.phase === 'in_trip' || s.phase === 'starting';
+    $('btn-start').disabled = busy || inTrip || s.phase === 'ending' || s.phase === 'unknown';
+    $('btn-stop').disabled = busy || !(inTrip || s.phase === 'ending');
+    if (!inTrip && s.phase !== 'ending') $('stop-panel').hidden = true;
+    $('auto').disabled = busy;
+    $('auto').checked = s.auto;
+    $('auto-detail').textContent = autoDetail(s);
+
+    // Now
+    const p = s.position;
+    setText('now-sog', p.hasFix && p.sogKnots !== null ? `${p.sogKnots.toFixed(1)} kn` : null);
+    setText('now-cog', p.hasFix && p.cog !== null ? `${p.cog}°` : null);
+    setText('now-motion', p.hasFix ? (p.moving ? 'Moving' : 'Stopped') : 'No GPS fix');
+    setText('now-pos', p.hasFix ? formatLatLon(p.lat, p.lon) : null);
+
+    // This trip
+    const t = s.trip;
+    setText('trip-since', t ? `${formatTime(t.since)}${t.source === 'auto' ? ' (Auto)' : t.source === 'resumed' ? ' (resumed)' : ''}` : null);
+    setText('trip-duration', t ? formatDuration(t.durationS) : null);
+    setText('trip-distance', t ? `${t.distanceNm.toFixed(1)} nm` : null);
+    setText('trip-points', t ? t.pointsSent : null);
+    // SeaPeople drops slow (< 0.5 kn) and spiky fixes from the line; a trip
+    // needs 2 stored points to be saved.
+    setText('trip-stored', t && sp.pointCount !== null ? `${sp.pointCount}${sp.pointCount < 2 ? ' (2 needed to save)' : ''}` : null);
+
+    // SeaPeople / upload
+    setText('sp-online', sp.online === null ? 'Not checked yet' : sp.online ? 'Online' : `Offline${sp.lastError ? ` (${sp.lastError})` : ''}`);
+    setText('sp-visibility', sp.visibility ? capitalize(sp.visibility) : null);
+    setText('up-last', s.upload.lastSentAt ? formatTime(s.upload.lastSentAt) : null);
+    setText('up-pending', s.upload.pending + (s.upload.retryInS > 0 && s.upload.pending ? ` (retry in ${s.upload.retryInS}s)` : ''));
+
+    // History
+    const lt = s.lastTrip;
+    setText('last-trip', lt ? `${OUTCOMES[lt.outcome] || lt.outcome}${lt.visibility ? ` (${lt.visibility})` : ''} · ${lt.distanceNm.toFixed(1)} nm · ${formatTime(lt.endedAt)}` : null);
+    setText('tot-saved', s.totals.tripsSaved);
+    setText('tot-discarded', s.totals.tripsDiscarded);
+    setText('tot-points', s.totals.pointsSent);
+  }
+
+  function phaseDetail(s) {
+    switch (s.phase) {
+      case 'in_trip':
+        return s.position.hasFix && !s.position.moving ? 'Stopped — trip still running' : '';
+      case 'starting':
+        return 'Waiting for SeaPeople to confirm. Positions are being stored.';
+      case 'ending':
+        return s.seapeople.online === false ? 'SeaPeople is unreachable — will retry.' : '';
+      case 'other_device':
+        return 'The plugin will not send positions until that trip ends.';
+      default:
+        return '';
+    }
+  }
+
+  function autoDetail(s) {
+    if (!s.auto) return 'Auto is off — start and stop trips with the buttons.';
+    if (!s.autoArmed) return 'Auto is on, waiting for the boat to stop before it can start the next trip.';
+    const st = s.settings;
+    return `Auto starts a trip after ${st.tripStartDelay} min moving and ends it after ${st.tripEndDelay} min stopped.`;
+  }
+
+  // --- Buttons -----------------------------------------------------------------
+
+  async function command(method, path, body) {
+    busy = true;
+    if (state) render();
+    const r = await api(method, path, body);
+    busy = false;
+    if (r.ok) commandMessage = null;
+    else flash(failureText(r), r.data.error === 'not_enough_points' ? 'info' : undefined);
+    if (r.data.state) { state = r.data.state; render(); }
+    refresh();
+    return r;
+  }
+
+  function openStopPanel() {
+    const preferred = state && state.settings ? state.settings.tripVisibility : 'private';
+    for (const btn of $('stop-panel').querySelectorAll('[data-save]')) {
+      btn.classList.toggle('selected', btn.dataset.save === 'true' && btn.dataset.visibility === preferred);
+    }
+    $('stop-panel').hidden = false;
+  }
+
+  function bindControls() {
+    $('btn-start').addEventListener('click', () => command('POST', '/trip/start'));
+    $('btn-stop').addEventListener('click', openStopPanel);
+    $('stop-cancel').addEventListener('click', () => { $('stop-panel').hidden = true; });
+
+    $('stop-panel').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-save]');
+      if (!btn) return;
+      const save = btn.dataset.save === 'true';
+      if (!save && !window.confirm('Discard this trip? It will not be saved to your logbook.')) return;
+      $('stop-panel').hidden = true;
+      const body = save ? { save: true, visibility: btn.dataset.visibility } : { save: false };
+      const r = await command('POST', '/trip/stop', body);
+      if (r.ok && r.data.phase === 'ending') {
+        flash('SeaPeople could not be reached. The trip will be ended as soon as it is back.', 'info');
+      }
+    });
+
+    $('auto').addEventListener('change', (e) => command('PUT', '/auto', { auto: e.target.checked }));
+  }
+
+  // --- Settings form -------------------------------------------------------------
+
+  function buildForm() {
+    const wrap = $('settings-fields');
+    for (const f of FIELDS) {
+      const row = document.createElement('div');
+      row.className = 'field';
+
+      const label = document.createElement('label');
+      label.htmlFor = `set-${f.key}`;
+      label.textContent = f.label;
+
+      let input;
+      if (f.type === 'select') {
+        input = document.createElement('select');
+        for (const [value, text] of f.options) {
+          const opt = document.createElement('option');
+          opt.value = value;
+          opt.textContent = text;
+          input.appendChild(opt);
+        }
+      } else {
+        input = document.createElement('input');
+        input.type = f.type;
+        if (f.type === 'number') {
+          input.min = f.min;
+          input.max = f.max;
+          input.step = f.step || 1;
+          input.inputMode = 'decimal';
+        }
+      }
+      input.id = `set-${f.key}`;
+      input.name = f.key;
+      input.addEventListener('input', () => { formDirty = true; });
+
+      const control = document.createElement('div');
+      control.appendChild(input);
+      if (f.unit) {
+        const unit = document.createElement('span');
+        unit.className = 'unit';
+        unit.textContent = f.unit;
+        control.appendChild(unit);
+      }
+
+      const hint = document.createElement('div');
+      hint.className = 'hint';
+      hint.textContent = f.hint;
+
+      row.append(label, control, hint);
+      wrap.appendChild(row);
+    }
+  }
+
+  function fillForm(settings) {
+    if (!settings) return;
+    for (const f of FIELDS) {
+      const input = $(`set-${f.key}`);
+      if (f.type === 'checkbox') input.checked = !!settings[f.key];
+      else input.value = settings[f.key];
+    }
+    formDirty = false;
+    $('settings-errors').hidden = true;
+  }
+
+  function readForm() {
+    const out = {};
+    for (const f of FIELDS) {
+      const input = $(`set-${f.key}`);
+      if (f.type === 'checkbox') out[f.key] = input.checked;
+      else if (f.type === 'number') out[f.key] = input.value === '' ? NaN : Number(input.value);
+      else out[f.key] = input.value;
+    }
+    return out;
+  }
+
+  function bindForm() {
+    $('settings-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await api('PUT', '/settings', readForm());
+      const errEl = $('settings-errors');
+      if (r.ok) {
+        errEl.hidden = true;
+        fillForm(r.data.settings);
+        flash('Settings saved.', 'info', 3000);
+        refresh();
+      } else {
+        errEl.textContent = failureText(r);
+        errEl.hidden = false;
+      }
+    });
+    $('settings-reset').addEventListener('click', () => {
+      if (state) fillForm(state.settings);
+    });
+  }
+
+  // --- Formatting ---------------------------------------------------------------
+
+  function formatTime(iso) {
+    const d = new Date(iso);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return sameDay ? time : `${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} ${time}`;
+  }
+
+  function formatDuration(totalS) {
+    const h = Math.floor(totalS / 3600);
+    const m = Math.floor((totalS % 3600) / 60);
+    return h ? `${h}h ${m}m` : `${m}m`;
+  }
+
+  function formatLatLon(lat, lon) {
+    const part = (v, pos, neg) => {
+      const a = Math.abs(v);
+      const deg = Math.floor(a);
+      const min = (a - deg) * 60;
+      return `${deg}°${min.toFixed(3)}′${v >= 0 ? pos : neg}`;
+    };
+    return `${part(lat, 'N', 'S')} ${part(lon, 'E', 'W')}`;
+  }
+
+  function capitalize(s) {
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  // --- Start -----------------------------------------------------------------------
+
+  buildForm();
+  bindControls();
+  bindForm();
+  refresh();
+  startPolling();
+})();

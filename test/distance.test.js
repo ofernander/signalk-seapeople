@@ -19,3 +19,16 @@ test('opposite bearings are 180° apart', () => {
 test('result never exceeds 180°', () => {
   assert.equal(angularDiffDegrees(10, 300), 70);
 });
+
+// --- haversineMeters ---------------------------------------------------------
+
+const { haversineMeters, METERS_PER_NM } = require('../plugin/lib/distance');
+
+test('same point is 0 m', () => {
+  assert.equal(haversineMeters(10, 20, 10, 20), 0);
+});
+
+test('one minute of latitude is about one nautical mile', () => {
+  const m = haversineMeters(0, 0, 1 / 60, 0);
+  assert.ok(Math.abs(m - METERS_PER_NM) < 5, `got ${m}`);
+});

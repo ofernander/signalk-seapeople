@@ -2,7 +2,9 @@ const schema = require('./lib/schema');
 const Storage = require('./lib/storage');
 const Collector = require('./lib/collector');
 const Client = require('./lib/client');
+const Settings = require('./lib/settings');
 const Sync = require('./lib/sync');
+const { registerRoutes } = require('./lib/routes');
 const { version } = require('../package.json');
 
 module.exports = function (app) {
@@ -15,8 +17,17 @@ module.exports = function (app) {
     uiSchema: {},
 
     storage: null,
+    settings: null,
     sync: null,
     options: {},
+
+    // Webapp API under /plugins/signalk-seapeople. Handlers resolve the live
+    // Sync/Settings per request, so they keep working across plugin restarts.
+    registerWithRouter: function (router) {
+      registerRoutes(router, () => (
+        plugin.sync && plugin.settings ? { sync: plugin.sync, settings: plugin.settings } : null
+      ));
+    },
 
     start: function (options) {
       plugin.options = options || {};
@@ -36,8 +47,12 @@ module.exports = function (app) {
           return;
         }
 
+        plugin.settings = new Settings(app);
+        plugin.settings.load();
+
         plugin.sync = new Sync(app, {
           storage: plugin.storage,
+          settings: plugin.settings,
           collector: new Collector(app, plugin.options),
           client: new Client(apiKey, { userAgent: `signalk-seapeople/${version}` })
         }, plugin.options);
@@ -60,6 +75,7 @@ module.exports = function (app) {
         plugin.storage.close();
         plugin.storage = null;
       }
+      plugin.settings = null;
       app.setPluginStatus('Stopped');
     }
   };

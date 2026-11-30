@@ -23,3 +23,12 @@ npm link signalk-seapeople
 ```
 
 Restart SignalK, enable the plugin, and paste your SeaPeople API key into the plugin configuration.
+
+## Usage
+Open **SeaPeople Tracker** from the SignalK **Webapps** menu (`http://<signalk-server>:3000/signalk-seapeople/`).
+
+- **Start trip / Stop trip** — start a SeaPeople trip now; on stop, save it to your logbook (Private, Following or Everyone) or discard it.
+- **Auto** — starts a trip once the boat has been moving for a few minutes and ends it after it has been stopped for a while. Stays on across restarts.
+- **Settings** — report interval, moving speed, Auto delays, turn capture, offline storage and trip defaults. Changing settings needs a SignalK admin login.
+
+Positions are only sent while a trip is running.

@@ -1,14 +1,15 @@
 /**
- * Sync tests — sampling decisions, upload outcomes and Off mode.
+ * Sync tests — the trip state machine, sampling and upload.
  *
  * Collaborators are fakes: an in-memory queue with the Storage interface, a
- * scripted client that answers with Client-shaped results, and a collector that
- * returns whatever reading the test sets. The clock is injected, and tick() /
- * runOff() are called directly — timers are never started.
+ * scripted client that answers with Client-shaped results, a settings object,
+ * and a collector that returns whatever reading the test sets. The clock is
+ * injected, and tick() / commands are awaited directly — no timers run.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Sync = require('../plugin/lib/sync');
+const { defaults } = require('../plugin/lib/settings');
 const { shouldRecord, isMoving } = Sync;
 
 // --- Fakes -------------------------------------------------------------------
@@ -25,6 +26,7 @@ function fakeApp() {
 function fakeStorage() {
   let nextId = 1;
   const rows = [];
+  const totals = { pointsSent: 0, tripsSaved: 0, tripsDiscarded: 0 };
   return {
     rows,
     addPoint(p) { const id = nextId++; rows.push({ id, ...p }); return id; },
@@ -37,26 +39,33 @@ function fakeStorage() {
       });
     },
     deleteUpTo(lastId) { while (rows.length && rows[0].id <= lastId) rows.shift(); },
-    countPending() { return rows.length; }
+    countPending() { return rows.length; },
+    clear() { rows.length = 0; },
+    addTotal(key, n = 1) { totals[key] = (totals[key] || 0) + n; },
+    getTotals() { return { ...totals }; }
   };
 }
 
 const ok = (data) => ({ ok: true, status: 200, data });
 const err = (status, error) => ({ ok: false, status, error, message: `HTTP ${status}` });
 
+const IDLE = ok({ status: 'idle', trackingSince: null, pointCount: 0, lastPositionAt: null, heldByThisKey: false, visibility: 'live' });
+const HELD = ok({ status: 'tracking', trackingSince: '2026-11-30T08:00:00.000Z', pointCount: 40, lastPositionAt: null, heldByThisKey: true, visibility: 'live' });
+const OTHER = ok({ status: 'tracking', trackingSince: '2026-11-30T08:00:00.000Z', pointCount: 40, lastPositionAt: null, heldByThisKey: false, visibility: 'live' });
+
 /**
- * Scripted client. `script[method]` is an array of results consumed in order;
- * when it runs out the last result repeats. Calls are recorded.
+ * Scripted client. script[method] is an array of results consumed in order;
+ * the last one repeats. Calls are recorded.
  */
 function fakeClient(script = {}) {
   const calls = [];
-  const defaults = {
+  const queues = {
+    status: [IDLE],
     start: [ok({ status: 'tracking', trackingSince: null })],
-    status: [ok({ status: 'tracking', heldByThisKey: true, visibility: 'live', pointCount: 0, trackingSince: null, lastPositionAt: null })],
     uploadPositions: [ok({ accepted: 1 })],
-    stop: [ok({ status: 'idle' })]
+    stop: [ok({ status: 'idle' })],
+    ...script
   };
-  const queues = { ...defaults, ...script };
   const answer = (method) => async (arg) => {
     calls.push({ method, arg });
     const q = queues[method];
@@ -64,249 +73,488 @@ function fakeClient(script = {}) {
   };
   return {
     calls,
+    queues,
     called: (m) => calls.filter(c => c.method === m),
-    start: answer('start'),
     status: answer('status'),
+    start: answer('start'),
     uploadPositions: answer('uploadPositions'),
     stop: answer('stop'),
     retryAfterSeconds: () => 0
   };
 }
 
-function reading(over = {}) {
-  return { t: '2026-11-30T12:00:00.000Z', lat: 10, lon: 20, sog: 3, cog: 90, sogKnots: 3 * 1.94384, ...over };
-}
+const MOVING = { t: '2026-11-30T12:00:00.000Z', lat: 10, lon: 20, sog: 3, cog: 90, sogKnots: 5.8 };
+const STILL = { ...MOVING, sog: 0.05, sogKnots: 0.1 };
 
-function makeSync({ options = {}, script, read = reading() } = {}) {
+function makeSync({ settings = {}, script, read = MOVING, options = {} } = {}) {
   const app = fakeApp();
   const storage = fakeStorage();
   const client = fakeClient(script);
   const clock = { now: 1_000_000 };
+  const s = { ...defaults(), ...settings };
   const collector = { current: read, collect() { return this.current; } };
-  const sync = new Sync(app, { storage, client, collector, now: () => clock.now }, {
-    interval: 60, minSpeed: 1, stationaryInterval: 60, turnBoost: true, turnThreshold: 20, batchLimit: 500,
-    ...options
-  });
-  return { sync, app, storage, client, clock, collector };
+  const sync = new Sync(app, {
+    storage, client, collector,
+    settings: { values: s, get() { return { ...this.values }; } },
+    now: () => clock.now
+  }, { batchLimit: 500, ...options });
+  const advance = async (ms, reading) => {
+    if (reading !== undefined) collector.current = reading;
+    clock.now += ms;
+    await sync.tick();
+  };
+  return { sync, app, storage, client, clock, collector, s, advance };
 }
 
-const OPTS = { interval: 60, minSpeed: 1, stationaryInterval: 60, turnBoost: true, turnThreshold: 20 };
+const MIN = 60_000;
+const S = defaults();
 
 // --- isMoving / shouldRecord -------------------------------------------------
 
-test('moving at or above minSpeed, stationary below', () => {
-  assert.equal(isMoving(reading({ sogKnots: 1 }), OPTS), true);
-  assert.equal(isMoving(reading({ sogKnots: 0.9 }), OPTS), false);
+test('moving at or above minSpeed, stationary below; unknown SOG counts as moving', () => {
+  assert.equal(isMoving({ sogKnots: 1 }, S), true);
+  assert.equal(isMoving({ sogKnots: 0.9 }, S), false);
+  assert.equal(isMoving({ sogKnots: null }, S), true);
 });
 
-test('unknown SOG counts as moving', () => {
-  assert.equal(isMoving(reading({ sog: null, sogKnots: null }), OPTS), true);
+test('first reading of a trip is recorded', () => {
+  assert.equal(shouldRecord({ lastRecordAt: null, lastCourse: null }, MOVING, S, 0), true);
 });
 
-test('first reading is recorded (startup point)', () => {
-  assert.equal(shouldRecord({ lastRecordAt: null, lastCourse: null }, reading(), OPTS, 0), true);
-});
-
-test('first reading while stationary with stationary reporting off is not recorded', () => {
-  const opts = { ...OPTS, stationaryInterval: 0 };
-  assert.equal(shouldRecord({ lastRecordAt: null, lastCourse: null }, reading({ sogKnots: 0 }), opts, 0), false);
-});
-
-test('moving: records once the interval has passed', () => {
+test('records every interval, moving or briefly stopped', () => {
   const state = { lastRecordAt: 0, lastCourse: 90 };
-  assert.equal(shouldRecord(state, reading(), OPTS, 59_000), false);
-  assert.equal(shouldRecord(state, reading(), OPTS, 60_000), true);
+  assert.equal(shouldRecord(state, MOVING, S, 59_000), false);
+  assert.equal(shouldRecord(state, MOVING, S, 60_000), true);
+  assert.equal(shouldRecord(state, STILL, S, 60_000), true);
 });
 
-test('moving: a turn past the threshold records early', () => {
+test('a turn past the threshold records early, only while moving', () => {
   const state = { lastRecordAt: 0, lastCourse: 90 };
-  assert.equal(shouldRecord(state, reading({ cog: 105 }), OPTS, 5_000), false);
-  assert.equal(shouldRecord(state, reading({ cog: 110 }), OPTS, 5_000), true);
+  assert.equal(shouldRecord(state, { ...MOVING, cog: 105 }, S, 5_000), false);
+  assert.equal(shouldRecord(state, { ...MOVING, cog: 110 }, S, 5_000), true);
+  assert.equal(shouldRecord(state, { ...STILL, cog: 270 }, S, 5_000), false, 'COG swing when stopped is noise');
+  assert.equal(shouldRecord(state, { ...MOVING, cog: 270 }, { ...S, turnBoost: false }, 5_000), false);
 });
 
-test('turn detection is off when turnBoost is disabled', () => {
-  const state = { lastRecordAt: 0, lastCourse: 90 };
-  assert.equal(shouldRecord(state, reading({ cog: 270 }), { ...OPTS, turnBoost: false }, 5_000), false);
-});
+// --- Startup -----------------------------------------------------------------
 
-test('stationary: no turn points, records only after stationaryInterval', () => {
-  const state = { lastRecordAt: 0, lastCourse: 90 };
-  const still = reading({ sogKnots: 0.2, cog: 270 });
-  assert.equal(shouldRecord(state, still, OPTS, 5_000), false, 'COG swing at anchor is noise');
-  assert.equal(shouldRecord(state, still, OPTS, 59 * 60_000), false);
-  assert.equal(shouldRecord(state, still, OPTS, 60 * 60_000), true);
-});
-
-// --- On mode: upload outcomes ---------------------------------------------------
-
-test('first tick claims the session, records and uploads', async () => {
+test('startup with no trip: idle, nothing recorded or started', async () => {
   const { sync, client, storage, app } = makeSync();
   await sync.tick();
+  assert.equal(sync.phase, 'idle');
+  assert.equal(client.called('start').length, 0);
+  assert.equal(storage.countPending(), 0);
+  assert.equal(app.statuses.at(-1), 'Idle · Auto off');
+});
 
-  assert.equal(client.called('start').length, 1);
+test('startup mid-trip resumes the same trip without calling start', async () => {
+  const { sync, client } = makeSync({ script: { status: [HELD] } });
+  await sync.tick();
+  assert.equal(sync.phase, 'in_trip');
+  assert.equal(client.called('start').length, 0);
   assert.equal(client.called('uploadPositions').length, 1);
-  assert.deepEqual(client.called('uploadPositions')[0].arg, [
-    { t: '2026-11-30T12:00:00.000Z', lat: 10, lon: 20, sog: 3, cog: 90 }
-  ], 'wire points carry no internal id or sogKnots');
-  assert.equal(storage.countPending(), 0);
-  assert.match(app.statuses.at(-1), /^Tracking · Live · last sent /);
+  assert.equal(sync.getState().trip.source, 'resumed');
+  assert.equal(sync.getState().trip.since, '2026-11-30T08:00:00.000Z');
 });
 
-test('the session is claimed once, not on every upload', async () => {
-  const { sync, client, clock } = makeSync();
+test('startup while another device tracks: stand down, re-check later', async () => {
+  const { sync, client, storage, advance } = makeSync({ script: { status: [OTHER, IDLE] } });
   await sync.tick();
-  clock.now += 60_000;
+  assert.equal(sync.phase, 'other_device');
+  assert.equal(storage.countPending(), 0);
+
+  await advance(5_000);
+  assert.equal(client.called('status').length, 1, 'no re-check before the retry delay');
+  await advance(MIN);
+  assert.equal(sync.phase, 'idle');
+});
+
+test('startup offline: stays unknown and retries', async () => {
+  const { sync, app } = makeSync({ script: { status: [err(0, 'network'), IDLE] } });
   await sync.tick();
+  assert.equal(sync.phase, 'unknown');
+  assert.equal(app.statuses.at(-1), 'Offline · cannot reach SeaPeople');
+});
+
+// --- Manual start / stop -------------------------------------------------------
+
+test('startTrip starts a SeaPeople trip; ticks record and upload', async () => {
+  const { sync, client, storage } = makeSync();
+  await sync.tick();
+  const r = await sync.startTrip();
+  assert.deepEqual(r, { ok: true, phase: 'in_trip' });
   assert.equal(client.called('start').length, 1);
-  assert.equal(client.called('uploadPositions').length, 2);
+
+  await sync.tick();
+  assert.equal(client.called('uploadPositions').length, 1);
+  assert.equal(storage.countPending(), 0);
+  assert.equal(sync.getState().trip.pointsSent, 1);
+  assert.equal(sync.getState().totals.pointsSent, 1);
 });
 
-test('network failure keeps points queued and shows Offline', async () => {
-  const { sync, storage, app } = makeSync({ script: { uploadPositions: [err(0, 'network')] } });
+test('two concurrent startTrip calls start only one trip', async () => {
+  const { sync, client } = makeSync();
   await sync.tick();
+  await Promise.all([sync.startTrip(), sync.startTrip()]);
+  assert.equal(client.called('start').length, 1);
+});
+
+test('startTrip while another device tracks reports it and records nothing', async () => {
+  const { sync, storage } = makeSync({ script: { start: [err(409, 'tracking_on_other_device')] } });
+  await sync.tick();
+  const r = await sync.startTrip();
+  assert.deepEqual(r, { ok: false, phase: 'other_device', error: 'tracking_on_other_device' });
+  await sync.tick();
+  assert.equal(storage.countPending(), 0);
+});
+
+test('stopTrip flushes the queue, then saves with the chosen visibility', async () => {
+  const { sync, client, storage } = makeSync({ script: { uploadPositions: [err(0, 'network'), ok({ accepted: 1 })] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick(); // upload fails -> 1 queued
   assert.equal(storage.countPending(), 1);
-  assert.match(app.statuses.at(-1), /^Offline · 1 point\(s\) pending/);
-});
 
-test('after a failure, uploads wait for the retry delay', async () => {
-  const { sync, client, clock } = makeSync({ script: { uploadPositions: [err(0, 'network'), ok({ accepted: 1 })] } });
-  await sync.tick();
-  clock.now += 5_000;
-  await sync.tick();
-  assert.equal(client.called('uploadPositions').length, 1, 'no retry 5s later');
-  clock.now += 60_000;
-  await sync.tick();
-  assert.equal(client.called('uploadPositions').length, 2);
-});
-
-test('offline storage disabled drops points that fail to send', async () => {
-  const { sync, storage } = makeSync({
-    options: { offlineBuffer: false },
-    script: { uploadPositions: [err(0, 'network')] }
-  });
-  await sync.tick();
+  const r = await sync.stopTrip({ save: true, visibility: 'following' });
+  assert.deepEqual(r, { ok: true, phase: 'idle' });
   assert.equal(storage.countPending(), 0);
+  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'following' });
+  assert.equal(sync.getState().lastTrip.outcome, 'saved');
+  assert.equal(sync.getState().lastTrip.visibility, 'following');
+  assert.equal(sync.getState().totals.tripsSaved, 1);
 });
 
-test('not_tracking reclaims the session and retries the batch once', async () => {
-  const { sync, client, storage } = makeSync({
-    script: { uploadPositions: [err(409, 'not_tracking'), ok({ accepted: 1 })] }
+test('stopTrip with discard', async () => {
+  const { sync, client } = makeSync();
+  await sync.tick();
+  await sync.startTrip();
+  await sync.stopTrip({ save: false });
+  assert.equal(client.called('stop')[0].arg.save, false);
+  assert.equal(sync.getState().lastTrip.outcome, 'discarded');
+  assert.equal(sync.getState().totals.tripsDiscarded, 1);
+});
+
+test('stopTrip when idle does nothing', async () => {
+  const { sync, client } = makeSync();
+  await sync.tick();
+  assert.deepEqual(await sync.stopTrip({ save: true }), { ok: true, phase: 'idle' });
+  assert.equal(client.called('stop').length, 0);
+});
+
+test('stopTrip offline keeps retrying until SeaPeople answers', async () => {
+  const { sync, client, advance } = makeSync({ script: { stop: [err(0, 'network'), ok({ status: 'idle' })] } });
+  await sync.tick();
+  await sync.startTrip();
+  const r = await sync.stopTrip({ save: true, visibility: 'private' });
+  assert.equal(r.phase, 'ending');
+
+  await advance(5_000);
+  assert.equal(client.called('stop').length, 1, 'waits for the retry delay');
+  await advance(MIN);
+  assert.equal(sync.phase, 'idle');
+  assert.equal(sync.getState().lastTrip.outcome, 'saved');
+});
+
+test('manual save of a too-short trip keeps the trip running and says why', async () => {
+  const { sync, client } = makeSync({ settings: { auto: true }, script: { stop: [err(409, 'not_enough_points')] } });
+  await sync.tick();
+  await sync.startTrip();
+  const r = await sync.stopTrip({ save: true });
+
+  assert.deepEqual(r, { ok: false, phase: 'in_trip', error: 'not_enough_points' });
+  assert.equal(client.called('stop').length, 1, 'no automatic discard');
+  assert.equal(sync.phase, 'in_trip');
+  assert.equal(sync.autoArmed, true, 'Auto arming restored — the trip did not end');
+  assert.equal(sync.getState().notice.code, 'not_enough_points');
+  assert.equal(sync.getState().lastTrip, null);
+});
+
+test('after a too-short save, Discard ends the trip', async () => {
+  const { sync, client } = makeSync({ script: { stop: [err(409, 'not_enough_points'), ok({ status: 'idle' })] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.stopTrip({ save: true });
+  const r = await sync.stopTrip({ save: false });
+  assert.deepEqual(r, { ok: true, phase: 'idle' });
+  assert.deepEqual(client.called('stop').map(c => c.arg.save), [true, false]);
+  assert.equal(sync.getState().lastTrip.outcome, 'discarded');
+  assert.equal(sync.getState().notice, null);
+});
+
+test('Auto ending a too-short trip discards it to free the session', async () => {
+  const { sync, client, advance } = makeSync({
+    settings: { auto: true },
+    script: { stop: [err(409, 'not_enough_points'), ok({ status: 'idle' })] }
   });
   await sync.tick();
+  await sync.startTrip();
+  await advance(MIN, STILL);
+  await advance(30 * MIN);
+  assert.deepEqual(client.called('stop').map(c => c.arg.save), [true, false]);
+  assert.equal(sync.getState().lastTrip.outcome, 'too_short');
+});
+
+test('stored point count follows SeaPeople: status, then accepted per upload', async () => {
+  const at = (n) => ok({ status: 'tracking', trackingSince: null, pointCount: n, lastPositionAt: null, heldByThisKey: true, visibility: 'live' });
+  const { sync, advance } = makeSync({ script: { status: [IDLE, at(0)], uploadPositions: [ok({ accepted: 0 }), ok({ accepted: 1 })] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();                 // status -> 0, upload accepted 0 (e.g. slow fix)
+  assert.equal(sync.getState().seapeople.pointCount, 0);
+  await advance(MIN);                // accepted 1
+  assert.equal(sync.getState().seapeople.pointCount, 1);
+});
+
+test('the too-short notice clears once SeaPeople has two points', async () => {
+  const at = (n) => ok({ status: 'tracking', trackingSince: null, pointCount: n, lastPositionAt: null, heldByThisKey: true, visibility: 'live' });
+  const { sync, advance } = makeSync({
+    script: { status: [IDLE, at(0)], stop: [err(409, 'not_enough_points')], uploadPositions: [ok({ accepted: 1 })] }
+  });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();                 // status 0 + 1 accepted = 1 stored
+  await sync.stopTrip({ save: true });
+  assert.equal(sync.getState().notice.code, 'not_enough_points');
+  await advance(MIN);                // 1 more accepted = 2 stored
+  assert.equal(sync.getState().seapeople.pointCount, 2);
+  assert.equal(sync.getState().notice, null);
+});
+
+test('a new trip does not show the previous trip\'s stored count', async () => {
+  const { sync } = makeSync({ script: { status: [IDLE, HELD] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
+  assert.equal(sync.getState().seapeople.pointCount, 41);
+  await sync.stopTrip({ save: true });
+  assert.equal(sync.getState().seapeople.pointCount, null);
+});
+
+test('stopping a trip SeaPeople never confirmed calls no stop and drops its points', async () => {
+  const { sync, client, storage } = makeSync({ script: { start: [err(0, 'network')] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
+  assert.equal(sync.phase, 'starting');
+  assert.equal(storage.countPending(), 1, 'points queue while start is retried');
+
+  await sync.stopTrip({ save: true });
+  assert.equal(client.called('stop').length, 0);
+  assert.equal(storage.countPending(), 0);
+  assert.equal(sync.getState().lastTrip.outcome, 'cancelled');
+});
+
+// --- Offline start -------------------------------------------------------------
+
+test('offline at trip start: points queue, then upload once start succeeds', async () => {
+  const { sync, storage, client, advance } = makeSync({
+    script: { start: [err(0, 'network'), ok({ status: 'tracking', trackingSince: null })] }
+  });
+  await sync.tick();
+  await sync.startTrip();
+  assert.equal(sync.phase, 'starting');
+  await advance(MIN);       // records, start retried -> ok
+  assert.equal(sync.phase, 'in_trip');
+  await advance(5_000);     // uploads the queue
+  assert.equal(storage.countPending(), 0);
+  assert.equal(client.called('uploadPositions')[0].arg.length, 1);
+});
+
+// --- Auto ------------------------------------------------------------------------
+
+test('Auto starts a trip after moving for tripStartDelay', async () => {
+  const { sync, client, advance } = makeSync({ settings: { auto: true } });
+  await sync.tick();                    // idle, moving since now
+  await advance(MIN);
+  assert.equal(client.called('start').length, 0, 'not before the delay');
+  await advance(MIN);
+  assert.equal(client.called('start').length, 1);
+  assert.equal(sync.getState().trip.source, 'auto');
+});
+
+test('Auto off never starts a trip', async () => {
+  const { sync, client, advance } = makeSync();
+  await sync.tick();
+  await advance(10 * MIN);
+  assert.equal(client.called('start').length, 0);
+});
+
+test('a brief burst of speed does not start a trip', async () => {
+  const { sync, client, advance } = makeSync({ settings: { auto: true }, read: MOVING });
+  await sync.tick();
+  await advance(MIN, STILL);
+  await advance(MIN, MOVING);
+  await advance(MIN);
+  assert.equal(client.called('start').length, 0, 'movement clock reset by the stop');
+});
+
+test('Auto ends a trip after stationary for tripEndDelay, with default save settings', async () => {
+  const { sync, client, advance } = makeSync({ settings: { auto: true, saveTrip: true, tripVisibility: 'everyone' } });
+  await sync.tick();
+  await sync.startTrip();
+  await advance(MIN, STILL);
+  await advance(29 * MIN);
+  assert.equal(client.called('stop').length, 0);
+  await advance(MIN);
+  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'everyone' });
+  assert.equal(sync.phase, 'idle');
+});
+
+test('Auto does not end a trip when Auto is off', async () => {
+  const { sync, client, advance } = makeSync();
+  await sync.tick();
+  await sync.startTrip();
+  await advance(MIN, STILL);
+  await advance(120 * MIN);
+  assert.equal(client.called('stop').length, 0);
+  assert.equal(sync.phase, 'in_trip');
+});
+
+test('manual stop disarms Auto until the boat has been stationary', async () => {
+  const { sync, client, advance } = makeSync({ settings: { auto: true } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.stopTrip({ save: true });
+  await advance(10 * MIN);
+  await advance(5_000);
+  assert.equal(client.called('start').length, 1, 'still under way — no new trip');
+
+  await advance(MIN, STILL);
+  await advance(2 * MIN);               // stationary for tripStartDelay -> re-armed
+  assert.equal(sync.autoArmed, true);
+  await advance(MIN, MOVING);
+  await advance(2 * MIN);
   assert.equal(client.called('start').length, 2);
-  assert.equal(client.called('uploadPositions').length, 2);
+});
+
+// --- Upload outcomes -------------------------------------------------------------
+
+test('trip ended in the SeaPeople app: go idle, drop queue, disarm Auto', async () => {
+  const { sync, storage } = makeSync({ settings: { auto: true }, script: { uploadPositions: [err(409, 'not_tracking')] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
+  assert.equal(sync.phase, 'idle');
   assert.equal(storage.countPending(), 0);
+  assert.equal(sync.autoArmed, false);
+  assert.equal(sync.getState().lastTrip.outcome, 'ended_elsewhere');
+});
+
+test('another device taking the session mid-trip: stand down, drop queue', async () => {
+  const { sync, storage } = makeSync({ script: { uploadPositions: [err(409, 'tracking_on_other_device')] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
+  assert.equal(sync.phase, 'other_device');
+  assert.equal(storage.countPending(), 0);
+  assert.equal(sync.getState().trip, null);
 });
 
 test('invalid_body drops the batch so the queue is not blocked', async () => {
   const { sync, storage, app } = makeSync({ script: { uploadPositions: [err(400, 'invalid_body')] } });
   await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
   assert.equal(storage.countPending(), 0);
   assert.ok(app.logs.some(m => /rejected 1 point/.test(m)));
 });
 
-test('another device holding the session keeps points and says so', async () => {
-  const { sync, storage, app } = makeSync({ script: { start: [err(409, 'tracking_on_other_device')] } });
+test('network failure keeps points and shows Offline', async () => {
+  const { sync, storage, app } = makeSync({ script: { uploadPositions: [err(0, 'network')] } });
+  await sync.tick();
+  await sync.startTrip();
   await sync.tick();
   assert.equal(storage.countPending(), 1);
-  assert.match(app.statuses.at(-1), /^Session held by another device · retrying/);
+  assert.match(app.statuses.at(-1), /^In trip · Offline · 1 point\(s\) pending/);
 });
 
-test('an invalid key is shown as a plugin error and points are kept', async () => {
-  const { sync, storage, app } = makeSync({ script: { start: [err(401, 'invalid_api_key')] } });
+test('offline storage disabled drops points that fail to send', async () => {
+  const { sync, storage } = makeSync({ settings: { offlineBuffer: false }, script: { uploadPositions: [err(0, 'network')] } });
   await sync.tick();
-  assert.equal(storage.countPending(), 1);
-  assert.match(app.errors.at(-1), /API key/);
-});
-
-test('a large backlog is sent one batch per upload, paced', async () => {
-  const { sync, storage, client, clock } = makeSync({ options: { batchLimit: 2 } });
-  for (let i = 0; i < 4; i++) storage.addPoint(reading({ t: `2026-11-30T11:00:0${i}.000Z` }));
-  await sync.tick(); // records 1 more -> 5 queued, sends 2
-  assert.equal(client.called('uploadPositions').length, 1);
-  assert.equal(storage.countPending(), 3);
-  clock.now += 100; // 2 points at 1200/min = 100ms
-  await sync.tick();
-  assert.equal(storage.countPending(), 1);
-});
-
-test('status updates are only pushed when the text changes', async () => {
-  const { sync, app, clock } = makeSync({ read: reading({ sogKnots: 0 }) });
-  await sync.tick();
-  const n = app.statuses.length;
-  clock.now += 5_000;
-  await sync.tick();
-  assert.equal(app.statuses.length, n);
-});
-
-test('no position: waiting status, nothing recorded', async () => {
-  const { sync, storage, app, client } = makeSync({ read: null });
+  await sync.startTrip();
   await sync.tick();
   assert.equal(storage.countPending(), 0);
-  assert.equal(client.calls.length, 0);
-  assert.equal(app.statuses.at(-1), 'Waiting for GPS position…');
 });
 
-test('no position for 5 minutes raises a plugin error', async () => {
-  const { sync, app, clock } = makeSync({ read: null });
+test('an invalid key is shown as a plugin error', async () => {
+  const { sync, app } = makeSync({ script: { status: [err(401, 'invalid_api_key')] } });
   await sync.tick();
-  clock.now += 5 * 60_000;
+  assert.match(app.errors.at(-1), /API key/);
+  assert.equal(sync.getState().seapeople.authError, app.errors.at(-1));
+});
+
+test('a backlog is sent one paced batch per upload', async () => {
+  const { sync, storage, client, advance } = makeSync({ options: { batchLimit: 2 } });
   await sync.tick();
+  await sync.startTrip();
+  for (let i = 0; i < 4; i++) storage.addPoint({ ...MOVING, t: `2026-11-30T11:00:0${i}.000Z` });
+  await sync.tick();        // records 1 -> 5 queued, sends 2
+  assert.equal(client.called('uploadPositions').length, 1);
+  assert.equal(storage.countPending(), 3);
+  await advance(100);       // 2 points at 1200/min = 100ms
+  assert.equal(storage.countPending(), 1);
+});
+
+test('starting a trip discards points left from an earlier one', async () => {
+  const { sync, storage } = makeSync();
+  await sync.tick();
+  storage.addPoint(MOVING);
+  await sync.startTrip();
+  assert.equal(storage.countPending(), 0);
+});
+
+// --- State / status ------------------------------------------------------------
+
+test('getState reports trip, position, SeaPeople and upload details', async () => {
+  const { sync, advance } = makeSync({ script: { status: [IDLE, HELD] } });
+  await sync.tick();
+  await sync.startTrip();
+  await advance(MIN, { ...MOVING, lat: 10 + 1 / 60 });
+
+  const st = sync.getState();
+  assert.equal(st.phase, 'in_trip');
+  assert.equal(st.auto, false);
+  assert.equal(st.trip.source, 'manual');
+  assert.equal(st.trip.durationS, 60);
+  assert.equal(st.trip.pointsSent, 1);
+  assert.deepEqual(st.position, { hasFix: true, lat: 10 + 1 / 60, lon: 20, sogKnots: 5.8, cog: 90, moving: true });
+  assert.equal(st.seapeople.online, true);
+  assert.equal(st.seapeople.visibility, 'live');
+  assert.equal(st.seapeople.pointCount, 41, '40 from GET /tracking + 1 accepted');
+  assert.equal(st.upload.pending, 0);
+  assert.equal(typeof st.upload.lastSentAt, 'string');
+});
+
+test('trip distance counts only movement between recorded points', async () => {
+  const { sync, advance } = makeSync();
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();                                         // first point at lat 10
+  await advance(MIN, { ...MOVING, lat: 10 + 1 / 60 });        // +1 nm moving
+  await advance(MIN, { ...STILL, lat: 10 + 2 / 60 });         // GPS jump while stopped: not counted
+  assert.equal(sync.getState().trip.distanceNm, 1);
+});
+
+test('status line in a trip shows visibility and last sent', async () => {
+  const { sync, app } = makeSync();
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
+  assert.match(app.statuses.at(-1), /^In trip · Live · last sent /);
+});
+
+test('no position yet: idle shows waiting for GPS; error after 5 minutes', async () => {
+  const { sync, app, advance } = makeSync({ read: null });
+  await sync.tick();
+  assert.equal(app.statuses.at(-1), 'Waiting for GPS position… · Auto off');
+  await advance(5 * MIN);
   assert.match(app.errors.at(-1), /No GPS position/);
 });
 
-// --- Off mode -------------------------------------------------------------------
-
-test('Off: flushes the queue, then saves the trip with the configured visibility', async () => {
-  const { sync, storage, client, app } = makeSync({ options: { trackingMode: 'off', saveTrip: true, tripVisibility: 'following' } });
-  storage.addPoint(reading());
-  await sync.runOff();
-
-  assert.equal(client.called('uploadPositions').length, 1);
-  assert.equal(storage.countPending(), 0);
-  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'following' });
-  assert.equal(app.statuses.at(-1), 'Off · trip saved (following)');
-});
-
-test('Off with saveTrip unchecked discards', async () => {
-  const { sync, client, app } = makeSync({ options: { trackingMode: 'off', saveTrip: false } });
-  await sync.runOff();
-  assert.equal(client.called('stop')[0].arg.save, false);
-  assert.equal(app.statuses.at(-1), 'Off · track discarded');
-});
-
-test('Off when idle does not call stop', async () => {
-  const { sync, client, app } = makeSync({
-    options: { trackingMode: 'off' },
-    script: { status: [ok({ status: 'idle', heldByThisKey: false, visibility: 'live' })] }
-  });
-  await sync.runOff();
-  assert.equal(client.called('stop').length, 0);
-  assert.equal(app.statuses.at(-1), 'Off · no active session');
-});
-
-test('Off never ends a session held by another device', async () => {
-  const { sync, client } = makeSync({
-    options: { trackingMode: 'off' },
-    script: { status: [ok({ status: 'tracking', heldByThisKey: false, visibility: 'live' })] }
-  });
-  await sync.runOff();
-  assert.equal(client.called('stop').length, 0);
-});
-
-test('Off: a trip too short to save is discarded to free the session', async () => {
-  const { sync, client, app } = makeSync({
-    options: { trackingMode: 'off' },
-    script: { stop: [err(409, 'not_enough_points'), ok({ status: 'idle' })] }
-  });
-  await sync.runOff();
-  assert.deepEqual(client.called('stop').map(c => c.arg.save), [true, false]);
-  assert.equal(app.statuses.at(-1), 'Off · trip too short to save — discarded');
-});
-
-test('Off: unreachable SeaPeople retries later and does not mark done', async () => {
-  const { sync, app } = makeSync({ options: { trackingMode: 'off' }, script: { status: [err(0, 'network')] } });
-  await sync.runOff();
-  assert.equal(sync.offDone, false);
-  assert.match(app.statuses.at(-1), /retrying/);
+test('status updates are only pushed when the text changes', async () => {
+  const { sync, app, advance } = makeSync();
+  await sync.tick();
+  const n = app.statuses.length;
+  await advance(5_000);
+  assert.equal(app.statuses.length, n);
 });

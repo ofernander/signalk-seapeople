@@ -91,3 +91,25 @@ test('queue survives close and reopen (restart keeps the backlog)', () => {
   assert.equal(reopened.countPending(), 1);
   cleanup(reopened, dir);
 });
+
+test('clear() empties the queue', () => {
+  const { storage, dir } = freshStorage();
+  for (let i = 0; i < 3; i++) storage.addPoint(point(i));
+  storage.clear();
+  assert.equal(storage.countPending(), 0);
+  cleanup(storage, dir);
+});
+
+test('totals start at zero and accumulate across reopen', () => {
+  const { storage, dir } = freshStorage();
+  assert.deepEqual(storage.getTotals(), { pointsSent: 0, tripsSaved: 0, tripsDiscarded: 0 });
+  storage.addTotal('pointsSent', 5);
+  storage.addTotal('pointsSent', 3);
+  storage.addTotal('tripsSaved');
+  storage.close();
+
+  const reopened = new Storage({ debug: () => {}, error: () => {}, getDataDirPath: () => dir });
+  assert.ok(reopened.init());
+  assert.deepEqual(reopened.getTotals(), { pointsSent: 8, tripsSaved: 1, tripsDiscarded: 0 });
+  cleanup(reopened, dir);
+});

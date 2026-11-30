@@ -49,23 +49,21 @@ test('plugin exposes a JSON configuration schema', () => {
 test('schema declares the settings the plugin actually reads', () => {
   const { properties } = createPlugin(fakeApp()).schema;
 
-  // Options index.js, sync.js and collector.js read by name. A rename on one
-  // side only would make the setting silently fall back to its default.
-  for (const key of [
-    'apiKey',
-    'trackingMode',
-    'saveTrip',
-    'tripVisibility',
-    'positionPath',
-    'interval',
-    'minSpeed',
-    'stationaryInterval',
-    'turnBoost',
-    'turnThreshold',
-    'offlineBuffer',
-    'batchLimit'
-  ]) {
+  // Options index.js, sync.js and collector.js read from the plugin config by
+  // name. A rename on one side only would make the setting silently fall back
+  // to its default.
+  for (const key of ['apiKey', 'positionPath', 'batchLimit']) {
     assert.ok(properties[key], `schema is missing "${key}"`);
+  }
+});
+
+test('webapp-owned settings are not duplicated in the plugin config', () => {
+  // These live in settings.json (settings.js). Two editors for one value would
+  // overwrite each other.
+  const { properties } = createPlugin(fakeApp()).schema;
+  const { FIELDS } = require('../plugin/lib/settings');
+  for (const key of Object.keys(FIELDS)) {
+    assert.equal(properties[key], undefined, `"${key}" should only be in settings.js`);
   }
 });
 
@@ -87,4 +85,17 @@ test('stop() is safe to call when the plugin was never started', () => {
   const plugin = createPlugin(fakeApp());
   // SignalK calls stop() on shutdown regardless of whether start() succeeded.
   assert.doesNotThrow(() => plugin.stop());
+});
+
+test('registerWithRouter registers the webapp API; it answers 503 before start()', async () => {
+  const plugin = createPlugin(fakeApp());
+  const routes = {};
+  const add = (method) => (p, h) => { routes[`${method} ${p}`] = h; };
+  const scoped = { get: add('GET'), post: add('POST'), put: add('PUT') };
+  plugin.registerWithRouter({ ...scoped, access: () => scoped });
+
+  assert.ok(routes['GET /api/state']);
+  const res = { status(c) { this.code = c; return this; }, json(b) { this.body = b; } };
+  await routes['GET /api/state']({}, res);
+  assert.equal(res.code, 503);
 });
