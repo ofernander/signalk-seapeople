@@ -11,17 +11,17 @@
   },
   "keywords": [
     "signalk-node-server-plugin",
-    "signalk-webapp",
+    "signalk-embeddable-webapp",
     "signalk-category-utility"
   ],
   "signalk-plugin-enabled-by-default": false,
   "signalk": {
-    "displayName": "SignalK-SeaPeople"
+    "displayName": "SignalK-SeaPeople",
+    "appIcon": "./icon-128.png"
   },
   "files": [
     "plugin/",
     "public/",
-    "assets/",
     "test/"
   ],
   "author": {

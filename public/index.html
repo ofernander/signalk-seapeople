@@ -4,17 +4,27 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SeaPeople Tracker</title>
+  <link rel="icon" type="image/png" href="icon-128.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <main>
     <header>
-      <h1>SeaPeople Tracker</h1>
-      <div id="phase" class="phase" data-phase="unknown">
-        <span class="dot"></span><span id="phase-text">Connecting…</span>
+      <img class="logo" src="icon-128.png" alt="">
+      <div class="titles">
+        <h1>SeaPeople Tracker</h1>
+        <div id="phase" class="phase" data-phase="unknown">
+          <span class="dot"></span><span id="phase-text">Connecting…</span>
+        </div>
+        <p id="phase-detail" class="detail"></p>
       </div>
-      <p id="phase-detail" class="detail"></p>
     </header>
+
+    <section class="tiles">
+      <div class="tile"><div class="label">speed</div><div id="tile-sog" class="value">—</div></div>
+      <div class="tile"><div class="label">distance</div><div id="tile-distance" class="value">—</div></div>
+      <div class="tile"><div class="label">trip time</div><div id="tile-duration" class="value">—</div></div>
+    </section>
 
     <div id="message" class="message" hidden></div>
 
@@ -45,7 +55,6 @@
       <div class="card">
         <h2>Now</h2>
         <dl>
-          <dt>Speed</dt><dd id="now-sog">—</dd>
           <dt>Course</dt><dd id="now-cog">—</dd>
           <dt>Motion</dt><dd id="now-motion">—</dd>
           <dt>Position</dt><dd id="now-pos">—</dd>
@@ -56,8 +65,6 @@
         <h2>This trip</h2>
         <dl>
           <dt>Started</dt><dd id="trip-since">—</dd>
-          <dt>Duration</dt><dd id="trip-duration">—</dd>
-          <dt>Distance</dt><dd id="trip-distance">—</dd>
           <dt>Points sent</dt><dd id="trip-points">—</dd>
           <dt>Stored by SeaPeople</dt><dd id="trip-stored">—</dd>
         </dl>

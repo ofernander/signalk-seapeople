@@ -117,6 +117,38 @@
     $(id).textContent = text === null || text === undefined || text === '' ? '—' : String(text);
   }
 
+  /** A stat tile: big value plus a small muted unit, or a dash. */
+  function setStat(id, value, unit) {
+    const el = $(id);
+    el.textContent = '';
+    if (value === null || value === undefined) { el.textContent = '—'; return; }
+    el.append(String(value));
+    if (unit) {
+      const u = document.createElement('span');
+      u.className = 'unit';
+      u.textContent = unit;
+      el.appendChild(u);
+    }
+  }
+
+  /** Trip time as tile parts, e.g. ["2", "h", "31", "m"] -> "2 h 31 m". */
+  function setDurationStat(id, totalS) {
+    const el = $(id);
+    el.textContent = '';
+    if (totalS === null || totalS === undefined) { el.textContent = '—'; return; }
+    const h = Math.floor(totalS / 3600);
+    const m = Math.floor((totalS % 3600) / 60);
+    const parts = h ? [[h, 'h'], [m, 'm']] : [[m, 'm']];
+    for (const [n, u] of parts) {
+      el.append(String(n));
+      const span = document.createElement('span');
+      span.className = 'unit';
+      span.textContent = u;
+      el.appendChild(span);
+      el.append(' ');
+    }
+  }
+
   function showMessage(text, kind) {
     const el = $('message');
     if (!text) { el.hidden = true; return; }
@@ -133,6 +165,9 @@
     $('btn-start').disabled = true;
     $('btn-stop').disabled = true;
     $('auto').disabled = true;
+    setStat('tile-sog', null);
+    setStat('tile-distance', null);
+    setDurationStat('tile-duration', null);
   }
 
   function render() {
@@ -161,22 +196,24 @@
     $('auto').checked = s.auto;
     $('auto-detail').textContent = autoDetail(s);
 
-    // Now
+    // Tiles
     const p = s.position;
-    setText('now-sog', p.hasFix && p.sogKnots !== null ? `${p.sogKnots.toFixed(1)} kn` : null);
+    const t = s.trip;
+    setStat('tile-sog', p.hasFix && p.sogKnots !== null ? p.sogKnots.toFixed(1) : null, 'kn');
+    setStat('tile-distance', t ? t.distanceNm.toFixed(1) : null, 'nm');
+    setDurationStat('tile-duration', t ? t.durationS : null);
+
+    // Now
     setText('now-cog', p.hasFix && p.cog !== null ? `${p.cog}°` : null);
     setText('now-motion', p.hasFix ? (p.moving ? 'Moving' : 'Stopped') : 'No GPS fix');
     setText('now-pos', p.hasFix ? formatLatLon(p.lat, p.lon) : null);
 
     // This trip
-    const t = s.trip;
     setText('trip-since', t ? `${formatTime(t.since)}${t.source === 'auto' ? ' (Auto)' : t.source === 'resumed' ? ' (resumed)' : ''}` : null);
-    setText('trip-duration', t ? formatDuration(t.durationS) : null);
-    setText('trip-distance', t ? `${t.distanceNm.toFixed(1)} nm` : null);
     setText('trip-points', t ? t.pointsSent : null);
     // SeaPeople drops slow (< 0.5 kn) and spiky fixes from the line; a trip
     // needs 2 stored points to be saved.
-    setText('trip-stored', t && sp.pointCount !== null ? `${sp.pointCount}${sp.pointCount < 2 ? ' (2 needed to save)' : ''}` : null);
+    setText('trip-stored', t && sp.pointCount !== null ? `${sp.pointCount}${sp.pointCount < 2 ? ' (need 2 to save)' : ''}` : null);
 
     // SeaPeople / upload
     setText('sp-online', sp.online === null ? 'Not checked yet' : sp.online ? 'Online' : `Offline${sp.lastError ? ` (${sp.lastError})` : ''}`);
@@ -359,12 +396,6 @@
     const sameDay = d.toDateString() === new Date().toDateString();
     const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
     return sameDay ? time : `${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} ${time}`;
-  }
-
-  function formatDuration(totalS) {
-    const h = Math.floor(totalS / 3600);
-    const m = Math.floor((totalS % 3600) / 60);
-    return h ? `${h}h ${m}m` : `${m}m`;
   }
 
   function formatLatLon(lat, lon) {
