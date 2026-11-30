@@ -1,0 +1,14 @@
+MISC_no_git/
+rsync_exclude.txt
+node_modules/
+package-lock.json
+*.log
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors
+*~

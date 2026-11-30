@@ -1,0 +1,33 @@
+{
+  "name": "signalk-seapeople",
+  "version": "0.1.0",
+  "description": "SignalK plugin that publishes vessel position to SeaPeople via the SeaPeople Tracking API",
+  "main": "plugin/index.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "signalk-node-server-plugin",
+    "signalk-category-utility"
+  ],
+  "signalk-plugin-enabled-by-default": false,
+  "signalk": {
+    "displayName": "SignalK-SeaPeople"
+  },
+  "files": [
+    "plugin/",
+    "assets/",
+    "test/"
+  ],
+  "author": {
+    "name": "Oliver Fernander"
+  },
+  "license": "GPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ofernander/signalk-seapeople.git"
+  }
+}

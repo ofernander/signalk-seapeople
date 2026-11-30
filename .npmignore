@@ -1,0 +1,7 @@
+node_modules/
+MISC_no_git/
+test/
+.github/
+.git/
+*.log
+.DS_Store
