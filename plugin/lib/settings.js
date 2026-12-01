@@ -24,7 +24,7 @@ const FIELDS = {
   turnThreshold:  { type: 'number', default: 20, min: 1, max: 180 },    // degrees
   offlineBuffer:  { type: 'boolean', default: true },
   saveTrip:       { type: 'boolean', default: true },
-  tripVisibility: { type: 'enum', default: 'private', values: VISIBILITIES }
+  tripVisibility: { type: 'enum', default: 'everyone', values: VISIBILITIES }
 };
 
 function defaults() {

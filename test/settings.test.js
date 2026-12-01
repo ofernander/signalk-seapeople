@@ -29,6 +29,10 @@ test('Auto is off by default', () => {
   assert.equal(defaults().auto, false);
 });
 
+test('saved trips are public (everyone) by default', () => {
+  assert.equal(defaults().tripVisibility, 'everyone');
+});
+
 test('unknown keys are rejected', () => {
   const r = validate({ stationaryInterval: 5 });
   assert.equal(r.ok, false);
