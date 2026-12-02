@@ -40,6 +40,8 @@ function fakeSync(over = {}) {
     getState: () => ({ phase: 'idle' }),
     startTrip: async () => { calls.push(['start']); return { ok: true, phase: 'in_trip' }; },
     stopTrip: async (args) => { calls.push(['stop', args]); return { ok: true, phase: 'idle' }; },
+    saveHeld: async (args) => { calls.push(['saveHeld', args]); return { ok: true, phase: 'idle' }; },
+    discardHeld: async () => { calls.push(['discardHeld']); return { ok: true, phase: 'idle' }; },
     ...over
   };
 }
@@ -67,6 +69,8 @@ test('access levels: state readonly, trip and auto readwrite, settings admin', (
   assert.equal(routes['POST /api/trip/start'].level, 'readwrite');
   assert.equal(routes['POST /api/trip/stop'].level, 'readwrite');
   assert.equal(routes['PUT /api/auto'].level, 'readwrite');
+  assert.equal(routes['POST /api/review/save'].level, 'readwrite');
+  assert.equal(routes['POST /api/review/discard'].level, 'readwrite');
   assert.equal(routes['PUT /api/settings'].level, 'admin');
   cleanup();
 });
@@ -233,4 +237,38 @@ test('readJson rejects invalid JSON and non-objects', async () => {
   await assert.rejects(readJson(streamReq('{nope')), /not valid JSON/);
   await assert.rejects(readJson({ body: [1, 2] }), /JSON object/);
   await assert.rejects(readJson({ body: 'true' }), /JSON object/);
+});
+
+// --- Review ---------------------------------------------------------------------
+
+test('POST /api/review/save uses the default visibility unless one is given', async () => {
+  const { call, sync, cleanup } = setup();
+  await call('POST /api/review/save', {});
+  await call('POST /api/review/save', { visibility: 'private' });
+  assert.deepEqual(sync.calls, [['saveHeld', { visibility: 'everyone' }], ['saveHeld', { visibility: 'private' }]]);
+  cleanup();
+});
+
+test('POST /api/review/save rejects a bad visibility', async () => {
+  const { call, sync, cleanup } = setup();
+  assert.equal((await call('POST /api/review/save', { visibility: 'public' })).statusCode, 400);
+  assert.equal(sync.calls.length, 0);
+  cleanup();
+});
+
+test('POST /api/review/save explains a refusal', async () => {
+  const sync = fakeSync({ saveHeld: async () => ({ ok: false, phase: 'in_trip', error: 'trip_active' }) });
+  const { call, cleanup } = setup({ sync });
+  const res = await call('POST /api/review/save', {});
+  assert.equal(res.statusCode, 409);
+  assert.match(res.body.message, /Finish the current trip/);
+  cleanup();
+});
+
+test('POST /api/review/discard discards', async () => {
+  const { call, sync, cleanup } = setup();
+  const res = await call('POST /api/review/discard', {});
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(sync.calls, [['discardHeld']]);
+  cleanup();
 });

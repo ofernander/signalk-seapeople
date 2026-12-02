@@ -3,6 +3,7 @@ const Storage = require('./lib/storage');
 const Collector = require('./lib/collector');
 const Client = require('./lib/client');
 const Settings = require('./lib/settings');
+const TrackFill = require('./lib/trackfill');
 const Sync = require('./lib/sync');
 const { registerRoutes } = require('./lib/routes');
 const { version } = require('../package.json');
@@ -53,6 +54,7 @@ module.exports = function (app) {
         plugin.sync = new Sync(app, {
           storage: plugin.storage,
           settings: plugin.settings,
+          trackfill: new TrackFill(app),
           collector: new Collector(app, plugin.options),
           client: new Client(apiKey, { userAgent: `signalk-seapeople/${version}` })
         }, plugin.options);

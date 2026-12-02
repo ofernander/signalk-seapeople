@@ -6,6 +6,8 @@
  *   POST /api/trip/start  readwrite  start a trip now
  *   POST /api/trip/stop   readwrite  { save: boolean, visibility? }
  *   PUT  /api/auto        readwrite  { auto: boolean }
+ *   POST /api/review/save    readwrite  { visibility? } held points -> new trip
+ *   POST /api/review/discard readwrite  drop held points
  *   PUT  /api/settings    admin      partial settings object
  *
  * SignalK makes plugin routes admin-only unless they are registered through
@@ -69,6 +71,30 @@ function registerRoutes(router, getContext) {
     if (!r.ok) return [500, { error: 'save_failed', message: r.errors.join('; ') }];
     return [200, { ok: true, state: snapshot(sync, settings) }];
   }, { body: true }));
+
+  const REVIEW_ERRORS = {
+    nothing_held: 'There are no held positions to save.',
+    trip_active: 'Finish the current trip first, then save the held positions.',
+    tracking_on_other_device: 'Another device is tracking on SeaPeople. End the trip there first.'
+  };
+
+  at('readwrite').post('/api/review/save', handler(getContext, async ({ sync, settings }, body) => {
+    if (body.visibility !== undefined && !VISIBILITIES.includes(body.visibility)) {
+      return [400, { error: 'invalid_body', message: `visibility must be one of ${VISIBILITIES.join(', ')}` }];
+    }
+    const r = await sync.saveHeld({ visibility: body.visibility || settings.get().tripVisibility });
+    const state = snapshot(sync, settings);
+    if (!r.ok) {
+      const message = REVIEW_ERRORS[r.error] || `SeaPeople could not start a trip (${r.error}). Try again later.`;
+      return [409, { error: r.error, message, phase: r.phase, state }];
+    }
+    return [200, { ok: true, phase: r.phase, state }];
+  }, { body: true }));
+
+  at('readwrite').post('/api/review/discard', handler(getContext, async ({ sync, settings }) => {
+    const r = await sync.discardHeld();
+    return [200, { ok: true, phase: r.phase, state: snapshot(sync, settings) }];
+  }));
 
   // Admin only: registered directly, without access().
   router.put('/api/settings', handler(getContext, async ({ sync, settings }, body) => {

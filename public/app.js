@@ -35,7 +35,7 @@
   // the server validates and its error messages are shown as-is.
   const FIELDS = [
     { key: 'interval', label: 'Report interval', unit: 's', type: 'number', min: 10, max: 3600, hint: 'How often a position is sent during a trip.' },
-    { key: 'minSpeed', label: 'Moving speed', unit: 'kn', type: 'number', min: 0, max: 20, step: 0.1, hint: 'At or above this speed the boat counts as moving.' },
+    { key: 'minSpeed', label: 'Moving speed', unit: 'kn', type: 'number', min: 0, max: 20, step: 0.1, hint: 'At or above this speed the boat counts as moving. Auto starts trips by speed; to end them it uses navigation state instead when your boat publishes a clear one (e.g. from Signal K Autostate).' },
     { key: 'tripStartDelay', label: 'Auto start after moving for', unit: 'min', type: 'number', min: 0, max: 60, hint: 'Auto starts a trip once the boat has been moving this long.' },
     { key: 'tripEndDelay', label: 'Auto end after stopped for', unit: 'min', type: 'number', min: 1, max: 1440, hint: 'Auto ends the trip once the boat has been stopped this long.' },
     { key: 'turnBoost', label: 'Extra points in turns', type: 'checkbox', hint: 'Send an extra point when course changes sharply while moving.' },
@@ -188,6 +188,8 @@
     else if (!s.position.hasFix) showMessage('Waiting for a GPS position from SignalK.', 'info');
     else showMessage(null);
 
+    renderReview(s);
+
     // Controls
     const inTrip = s.phase === 'in_trip' || s.phase === 'starting';
     $('btn-start').disabled = busy || inTrip || s.phase === 'ending' || s.phase === 'unknown';
@@ -208,10 +210,13 @@
     setText('now-cog', p.hasFix && p.cog !== null ? `${p.cog}°` : null);
     setText('now-motion', p.hasFix ? (p.moving ? 'Moving' : 'Stopped') : 'No GPS fix');
     setText('now-pos', p.hasFix ? formatLatLon(p.lat, p.lon) : null);
+    setText('now-state', s.detection.navState);
 
     // This trip
     setText('trip-since', t ? `${formatTime(t.since)}${t.source === 'auto' ? ' (Auto)' : t.source === 'resumed' ? ' (resumed)' : ''}` : null);
     setText('trip-points', t ? t.pointsSent : null);
+    // Positions read from the Signal K Track API (e.g. tracks plugin) to fill gaps.
+    setText('trip-filled', t ? (s.tracksAvailable === false ? 'no tracks plugin' : t.backfilled) : null);
     // SeaPeople drops slow (< 0.5 kn) and spiky fixes from the line; a trip
     // needs 2 stored points to be saved.
     setText('trip-stored', t && sp.pointCount !== null ? `${sp.pointCount}${sp.pointCount < 2 ? ' (need 2 to save)' : ''}` : null);
@@ -228,6 +233,25 @@
     setText('tot-saved', s.totals.tripsSaved);
     setText('tot-discarded', s.totals.tripsDiscarded);
     setText('tot-points', s.totals.pointsSent);
+  }
+
+  /** Held positions from a trip that ended outside the plugin. */
+  function renderReview(s) {
+    const panel = $('review-panel');
+    const rv = s.review;
+    if (!rv) { panel.hidden = true; return; }
+    const what = rv.reason === 'other_device'
+      ? 'Another device took over SeaPeople tracking'
+      : 'This trip was ended in the SeaPeople app';
+    const idle = s.phase === 'idle';
+    $('review-text').textContent = `${what} before ${rv.held} position(s) were sent (${formatTime(rv.at)}). ` +
+      (idle ? 'Save them as a trip, or discard them.' : 'Saving is available once the current trip has ended.');
+    for (const btn of panel.querySelectorAll('[data-review-save]')) {
+      btn.disabled = busy || !idle;
+      btn.classList.toggle('selected', btn.dataset.visibility === s.settings.tripVisibility);
+    }
+    $('review-discard').disabled = busy;
+    panel.hidden = false;
   }
 
   function phaseDetail(s) {
@@ -251,7 +275,8 @@
     if (!s.auto) return 'Auto is off — start and stop trips with the buttons.';
     if (!s.autoArmed) return 'Auto is on, waiting for the boat to stop before it can start the next trip.';
     const st = s.settings;
-    return `Auto starts a trip after ${st.tripStartDelay} min moving and ends it after ${st.tripEndDelay} min stopped.`;
+    const endBy = s.detection.source === 'state' ? ' (by navigation state)' : '';
+    return `Auto starts a trip after ${st.tripStartDelay} min moving and ends it after ${st.tripEndDelay} min stopped${endBy}.`;
   }
 
   // --- Buttons -----------------------------------------------------------------
@@ -291,6 +316,16 @@
       const r = await command('POST', '/trip/stop', body);
       if (r.ok && r.data.phase === 'ending') {
         flash('SeaPeople could not be reached. The trip will be ended as soon as it is back.', 'info');
+      }
+    });
+
+    $('review-panel').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-review-save]');
+      if (btn) command('POST', '/review/save', { visibility: btn.dataset.visibility });
+    });
+    $('review-discard').addEventListener('click', () => {
+      if (window.confirm('Discard the held positions? They will not be sent to SeaPeople.')) {
+        command('POST', '/review/discard');
       }
     });
 

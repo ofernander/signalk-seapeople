@@ -26,6 +26,17 @@
 
     <div id="message" class="message" hidden></div>
 
+    <section id="review-panel" class="card review-panel" hidden>
+      <h2>Needs review</h2>
+      <p id="review-text" class="detail"></p>
+      <div class="stop-choices">
+        <button class="btn" type="button" data-review-save data-visibility="private">Save · Private</button>
+        <button class="btn" type="button" data-review-save data-visibility="following">Save · Following</button>
+        <button class="btn" type="button" data-review-save data-visibility="everyone">Save · Everyone</button>
+        <button id="review-discard" class="btn danger-outline" type="button">Discard</button>
+      </div>
+    </section>
+
     <section class="controls">
       <button id="btn-start" class="btn primary" type="button">Start trip</button>
       <button id="btn-stop" class="btn danger" type="button">Stop trip</button>
@@ -56,6 +67,7 @@
           <dt>Course</dt><dd id="now-cog">—</dd>
           <dt>Motion</dt><dd id="now-motion">—</dd>
           <dt>Position</dt><dd id="now-pos">—</dd>
+          <dt>Nav state</dt><dd id="now-state">—</dd>
         </dl>
       </div>
 
@@ -64,6 +76,7 @@
         <dl>
           <dt>Started</dt><dd id="trip-since">—</dd>
           <dt>Points sent</dt><dd id="trip-points">—</dd>
+          <dt>Filled from tracks</dt><dd id="trip-filled">—</dd>
           <dt>Stored by SeaPeople</dt><dd id="trip-stored">—</dd>
         </dl>
       </div>

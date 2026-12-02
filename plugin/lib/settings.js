@@ -27,6 +27,10 @@ const FIELDS = {
   tripVisibility: { type: 'enum', default: 'everyone', values: VISIBILITIES }
 };
 
+// Settings that used to exist. Ignored quietly if still in a stored file.
+// tripDetection: Auto now picks navigation.state or speed by itself.
+const RETIRED = new Set(['tripDetection']);
+
 function defaults() {
   const out = {};
   for (const [key, rule] of Object.entries(FIELDS)) out[key] = rule.default;
@@ -92,6 +96,7 @@ class Settings {
 
     const values = defaults();
     for (const [key, value] of Object.entries(stored || {})) {
+      if (RETIRED.has(key)) continue;
       const problem = checkField(key, value);
       if (problem) {
         this.app.error(`[Settings] ignoring stored value: ${problem}`);

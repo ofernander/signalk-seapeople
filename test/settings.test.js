@@ -122,3 +122,15 @@ test('one invalid stored value falls back alone; the rest are kept', () => {
   assert.equal(errors.length, 2);
   cleanup(dir);
 });
+
+test('the retired tripDetection setting is gone, and ignored quietly if stored', () => {
+  assert.equal('tripDetection' in defaults(), false);
+  assert.equal(validate({ tripDetection: 'speed' }).ok, false);
+  const { dir, file, errors, settings } = fresh();
+  fs.writeFileSync(file, JSON.stringify({ tripDetection: 'state', auto: true }));
+  const v = settings.load();
+  assert.equal(v.auto, true);
+  assert.equal('tripDetection' in v, false);
+  assert.equal(errors.length, 0);
+  cleanup(dir);
+});

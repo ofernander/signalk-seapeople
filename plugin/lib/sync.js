@@ -18,14 +18,32 @@
  *                  plugin stands down and re-checks every RETRY_MS
  *
  * Trips start and end from the webapp buttons (startTrip/stopTrip) or, with
- * Auto on, from movement: start after `tripStartDelay` min continuously at or
- * above `minSpeed`, end after `tripEndDelay` min continuously below it. A
+ * Auto on, by themselves:
+ *   - start after `tripStartDelay` min continuously at or above `minSpeed`.
+ *     Speed only: navigation.state sources such as signalk-autostate check
+ *     every ~10 min, which would delay departures.
+ *   - end after `tripEndDelay` min continuously stopped, where "stopped" comes
+ *     from a fresh, clear navigation.state when there is one (anchor alarm set,
+ *     engine off at the dock, or under way while drifting on watch), otherwise
+ *     from speed (see endMotion()). A
  * manual stop disarms Auto until the boat has been stationary for
  * `tripStartDelay`, so stopping a trip while still under way does not
  * immediately open a new one.
  *
+ * Review instead of guessing: when a trip ends outside the plugin (ended in
+ * the SeaPeople app -> not_tracking, or another device takes the session),
+ * its unsent points are held (storage held_points) with a review record,
+ * rather than dropped. The user saves them as a trip (saveHeld) or discards
+ * them (discardHeld). Auto keeps working meanwhile.
+ *
  * A restart mid-trip resumes the same trip: GET /tracking reports
- * heldByThisKey, so the plugin keeps no trip state of its own on disk. stop()
+ * heldByThisKey, so the plugin keeps no trip state of its own on disk.
+ *
+ * Optional gap fill (trackfill.js): when a Signal K Track API provider such as
+ * @signalk/tracks-plugin is installed, positions the plugin did not record are
+ * read from it and queued — the departure before an Auto start confirmed, and
+ * the time the plugin was down before a resume. Without a provider nothing
+ * changes. stop()
  * never ends the SeaPeople session — SignalK calls it on shutdown and on every
  * plugin config save.
  *
@@ -35,12 +53,14 @@
  * apply without a restart.
  */
 const { angularDiffDegrees, haversineMeters, METERS_PER_NM } = require('./distance');
+const { classifyNavState } = require('./collector');
 
 const TICK_MS = 5000;                     // sampling check; local reads only
 const RETRY_MS = 60 * 1000;               // after network / server / session failures
 const AUTH_RETRY_MS = 5 * 60 * 1000;      // after 401/403 — needs user action
 const STATUS_REFRESH_MS = 10 * 60 * 1000; // re-read visibility/pointCount this often
 const NO_FIX_WARN_MS = 5 * 60 * 1000;     // raise an error if no GPS this long
+const STATE_MAX_AGE_MS = 15 * 60 * 1000;  // older navigation.state is stale
 const POSITIONS_PER_MIN = 1200;           // API upload budget per key
 const MAX_BATCH = 1000;                   // API: positions per request
 
@@ -55,7 +75,7 @@ const AUTH_ERRORS = {
 class Sync {
   /**
    * @param {object} app      SignalK app
-   * @param {object} deps     { storage, collector, client, settings, now? }
+   * @param {object} deps     { storage, collector, client, settings, trackfill?, now? }
    * @param {object} options  plugin config (positionPath, batchLimit)
    */
   constructor(app, deps, options) {
@@ -64,6 +84,7 @@ class Sync {
     this.collector = deps.collector;
     this.client = deps.client;
     this.settings = deps.settings;
+    this.trackfill = deps.trackfill || null;
     this.now = deps.now || Date.now;
     this.options = options || {};
 
@@ -78,14 +99,19 @@ class Sync {
     this.trip = null;        // { since, source, pointsSent, distanceM, lastLat, lastLon }
     this.ending = null;      // { save, visibility } while phase is 'ending'
     this.lastTrip = null;    // { outcome, visibility, endedAt, pointsSent, distanceNm }
+    this.pendingFill = null; // { from, to } ms window to read from the Track API
+    this.review = typeof this.storage.getReview === 'function' ? this.storage.getReview() : null;
+    this.tracksAvailable = null; // null until a fill is tried
     this.notice = null;      // { code, message } for the webapp, e.g. trip too short to save
     this.autoArmed = true;
 
     // Motion / sampling
     this.lastReading = null;
-    this.moving = false;
-    this.movingSince = null;
-    this.stationarySince = null;
+    this.moving = false;         // speed-based: turns, distance, status
+    this.underwaySince = null;   // trip motion (Auto): state or speed
+    this.stoppedSince = null;
+    this.navState = null;        // last { value, timestamp } read, or null
+    this.detection = { source: null, motion: null }; // end-of-trip motion and its source
     this.lastRecordAt = null;
     this.lastCourse = null;
     this.hadFix = false;
@@ -175,6 +201,47 @@ class Sync {
     });
   }
 
+  /**
+   * Send held points as a new SeaPeople trip and save it. Only while idle.
+   * Starts a session, moves the held points back into the queue and enters
+   * the normal 'ending' phase, whose flush/stop/retry handling then applies
+   * (offline retries, too-short trips discarded).
+   * @returns {Promise<{ ok: boolean, phase: string, error?: string }>}
+   */
+  saveHeld({ visibility }) {
+    return this.exclusive(async () => {
+      if (!this.review || this.storage.countHeld() === 0) return { ok: false, phase: this.phase, error: 'nothing_held' };
+      if (this.phase !== 'idle') return { ok: false, phase: this.phase, error: 'trip_active' };
+
+      const r = await this.client.start();
+      if (this.stopped) return { ok: false, phase: this.phase, error: 'stopped' };
+      this.noteResult(r);
+      if (!r.ok) {
+        this.updateStatus();
+        return { ok: false, phase: this.phase, error: r.error };
+      }
+      this.storage.unholdAll();
+      this.closeReview();
+      this.trip = { since: this.now(), source: 'review', pointsSent: 0, backfilled: 0, distanceM: 0, lastLat: null, lastLon: null };
+      this.phase = 'ending';
+      this.ending = { save: true, visibility: visibility || 'private', manual: false };
+      this.nextNetAt = 0;
+      await this.attemptEnd();
+      this.updateStatus();
+      return { ok: true, phase: this.phase };
+    });
+  }
+
+  /** Drop held points and close the review. */
+  discardHeld() {
+    return this.exclusive(async () => {
+      this.storage.clearHeld();
+      this.closeReview();
+      this.updateStatus();
+      return { ok: true, phase: this.phase };
+    });
+  }
+
   // --- Tick ------------------------------------------------------------------
 
   tick() {
@@ -192,7 +259,10 @@ class Sync {
     const reading = this.collector.collect();
     this.lastReading = reading;
     this.trackFix(reading, now);
-    if (reading) this.updateMotion(reading, s, now);
+    if (reading) this.moving = isMoving(reading, s);
+    this.navState = this.collector.readNavState ? this.collector.readNavState() : null;
+    this.detection = endMotion(reading, this.navState, s, now);
+    this.updateTripMotion(reading ? (this.moving ? 'underway' : 'stopped') : null, this.detection.motion, now);
 
     if ((this.phase === 'unknown' || this.phase === 'other_device') && now >= this.nextNetAt) {
       await this.resolvePhase();
@@ -200,6 +270,10 @@ class Sync {
     }
 
     this.runAuto(s, now);
+    if (this.pendingFill) {
+      await this.runFill();
+      if (this.stopped) return;
+    }
 
     if (reading && (this.phase === 'starting' || this.phase === 'in_trip') && shouldRecord(this, reading, s, now)) {
       this.record(reading, now);
@@ -233,37 +307,43 @@ class Sync {
     }
   }
 
-  /** Track how long the boat has been continuously moving or stationary. */
-  updateMotion(reading, s, now) {
-    this.moving = isMoving(reading, s);
-    if (this.moving) {
-      this.stationarySince = null;
-      if (this.movingSince === null) this.movingSince = now;
-    } else {
-      this.movingSince = null;
-      if (this.stationarySince === null) this.stationarySince = now;
+  /**
+   * Auto's two clocks. underwaySince (starts trips) follows speed only;
+   * stoppedSince (ends trips, re-arms Auto) follows endMotion(). null — no
+   * information this tick — leaves a clock as it is.
+   */
+  updateTripMotion(startMotion, stopMotion, now) {
+    if (startMotion === 'underway') {
+      if (this.underwaySince === null) this.underwaySince = now;
+    } else if (startMotion === 'stopped') {
+      this.underwaySince = null;
+    }
+    if (stopMotion === 'stopped') {
+      if (this.stoppedSince === null) this.stoppedSince = now;
+    } else if (stopMotion === 'underway') {
+      this.stoppedSince = null;
     }
   }
 
   /** Auto start/end decisions. Changes phase only; network work follows in step(). */
   runAuto(s, now) {
     const startMs = s.tripStartDelay * 60 * 1000;
-    if (!this.autoArmed && this.stationarySince !== null && now - this.stationarySince >= startMs) {
+    if (!this.autoArmed && this.stoppedSince !== null && now - this.stoppedSince >= startMs) {
       this.autoArmed = true;
       this.app.debug('[Sync] auto re-armed after stationary period');
     }
     if (!s.auto) return;
 
     if (this.phase === 'idle' && this.autoArmed &&
-        this.movingSince !== null && now - this.movingSince >= startMs) {
+        this.underwaySince !== null && now - this.underwaySince >= startMs) {
       this.app.debug('[Sync] auto: moving long enough — starting trip');
-      this.beginTrip('auto');
+      this.beginTrip('auto', this.underwaySince);
       return;
     }
 
     if ((this.phase === 'in_trip' || this.phase === 'starting') &&
-        this.stationarySince !== null && now - this.stationarySince >= s.tripEndDelay * 60 * 1000) {
-      this.app.debug('[Sync] auto: stationary long enough — ending trip');
+        this.stoppedSince !== null && now - this.stoppedSince >= s.tripEndDelay * 60 * 1000) {
+      this.app.debug(`[Sync] auto: stopped long enough (${this.detection.source}) — ending trip`);
       this.beginEnd({ save: s.saveTrip, visibility: s.tripVisibility });
     }
   }
@@ -285,10 +365,17 @@ class Sync {
 
   // --- Trip transitions ------------------------------------------------------
 
-  beginTrip(source) {
-    // Anything still queued belongs to an earlier trip; never backfill it here.
+  /**
+   * @param {string} source       'manual' | 'auto'
+   * @param {number} [departedAt] ms the boat got under way; the time before
+   *                              now is filled from the Track API, if any.
+   */
+  beginTrip(source, departedAt) {
+    // Anything still queued belongs to an earlier trip; never send it in this one.
     this.storage.clear();
-    this.trip = { since: this.now(), source, pointsSent: 0, distanceM: 0, lastLat: null, lastLon: null };
+    const now = this.now();
+    this.trip = { since: now, source, pointsSent: 0, backfilled: 0, distanceM: 0, lastLat: null, lastLon: null };
+    this.pendingFill = departedAt && departedAt < now ? { from: departedAt, to: now } : null;
     this.phase = 'starting';
     this.spPointCount = null;
     this.notice = null;
@@ -327,9 +414,30 @@ class Sync {
     this.app.debug(`[Sync] trip ${outcome}`);
   }
 
-  /** Another device holds the session: stand down and drop our queue. */
+  /**
+   * The trip ended outside the plugin: hold its unsent points for review
+   * instead of dropping them. Nothing unsent -> nothing to review.
+   */
+  holdQueue(reason) {
+    const n = this.storage.holdAll();
+    if (n === 0) return;
+    this.review = {
+      reason,                                       // 'ended_elsewhere' | 'other_device'
+      at: new Date(this.now()).toISOString(),
+      tripSince: this.trip ? new Date(this.trip.since).toISOString() : (this.review && this.review.tripSince) || null
+    };
+    this.storage.setReview(this.review);
+    this.app.error(`[Sync] ${n} unsent point(s) held for review (${reason})`);
+  }
+
+  closeReview() {
+    this.review = null;
+    this.storage.setReview(null);
+  }
+
+  /** Another device holds the session: stand down; hold anything unsent. */
   yieldToOtherDevice() {
-    this.storage.clear();
+    this.holdQueue('other_device');
     this.trip = null;
     this.ending = null;
     this.phase = 'other_device';
@@ -352,8 +460,14 @@ class Sync {
     if (d.status === 'tracking' && d.heldByThisKey) {
       if (this.phase !== 'in_trip') {
         const since = Date.parse(d.trackingSince);
-        this.trip = { since: Number.isFinite(since) ? since : this.now(), source: 'resumed', pointsSent: 0, distanceM: 0, lastLat: null, lastLon: null };
+        const now = this.now();
+        this.trip = { since: Number.isFinite(since) ? since : now, source: 'resumed', pointsSent: 0, backfilled: 0, distanceM: 0, lastLat: null, lastLon: null };
         this.phase = 'in_trip';
+        // Fill the time the plugin was down: from SeaPeople's last position, or
+        // our newest queued point if later (that one is still to be sent).
+        const lastAt = Date.parse(d.lastPositionAt);
+        const from = Math.max(Number.isFinite(lastAt) ? lastAt : this.trip.since, this.storage.newestPendingMs() || 0);
+        if (from < now) this.pendingFill = { from, to: now };
         this.app.debug('[Sync] resuming trip held by this key');
       }
     } else if (d.status === 'tracking') {
@@ -363,6 +477,24 @@ class Sync {
     } else {
       this.phase = 'idle';
     }
+  }
+
+  /** Queue positions the Track API has for the pending window. Local, no network. */
+  async runFill() {
+    const { from, to } = this.pendingFill;
+    this.pendingFill = null;
+    if (!this.trackfill) return;
+    const r = await this.trackfill.fetch(from, to);
+    if (this.stopped) return;
+    this.tracksAvailable = r.ok;
+    if (!r.ok) {
+      this.app.debug(`[Sync] no gap fill (${r.reason})`);
+      return;
+    }
+    if (!this.trip || !['starting', 'in_trip'].includes(this.phase)) return; // trip ended meanwhile
+    for (const p of r.points) this.storage.addPoint(p);
+    this.trip.backfilled += r.points.length;
+    this.app.debug(`[Sync] filled ${r.points.length} point(s) from the Track API (${Math.round((to - from) / 1000)}s gap)`);
   }
 
   async attemptStart() {
@@ -405,14 +537,14 @@ class Sync {
   async upload(s) {
     const batch = this.storage.getPending(this.batchLimit());
     if (batch.length === 0) return;
-    const lastId = batch[batch.length - 1].id;
+    const ids = batch.map((p) => p.id);
 
     const r = await this.client.uploadPositions(batch.map(({ id, ...p }) => p));
     if (this.stopped) return;
 
     if (r.ok) {
       this.noteResult(r);
-      this.storage.deleteUpTo(lastId);
+      this.storage.deleteIds(ids);
       this.storage.addTotal('pointsSent', batch.length);
       if (this.trip) this.trip.pointsSent += batch.length;
       this.addAccepted(r.data.accepted);
@@ -427,7 +559,7 @@ class Sync {
       // a manual stop: don't let Auto reopen one while still under way.
       this.noteResult(r);
       this.app.debug('[Sync] trip ended outside the plugin — going idle');
-      this.storage.clear();
+      this.holdQueue('ended_elsewhere');
       this.autoArmed = false;
       this.finishTrip('ended_elsewhere');
       return;
@@ -440,7 +572,7 @@ class Sync {
     if (r.error === 'invalid_body') {
       // A batch the server will never accept would block the queue forever.
       this.app.error(`[Sync] SeaPeople rejected ${batch.length} point(s) (${r.message}) — dropping them`);
-      this.storage.deleteUpTo(lastId);
+      this.storage.deleteIds(ids);
       this.online = true;
       return;
     }
@@ -454,12 +586,12 @@ class Sync {
   async attemptEnd() {
     while (this.storage.countPending() > 0) {
       const batch = this.storage.getPending(this.batchLimit());
-      const lastId = batch[batch.length - 1].id;
+      const ids = batch.map((p) => p.id);
       const r = await this.client.uploadPositions(batch.map(({ id, ...p }) => p));
       if (this.stopped) return;
       if (r.ok) {
         this.noteResult(r);
-        this.storage.deleteUpTo(lastId);
+        this.storage.deleteIds(ids);
         this.storage.addTotal('pointsSent', batch.length);
         if (this.trip) this.trip.pointsSent += batch.length;
         this.addAccepted(r.data.accepted);
@@ -467,11 +599,11 @@ class Sync {
         continue;
       }
       if (r.error === 'invalid_body') {
-        this.storage.deleteUpTo(lastId);
+        this.storage.deleteIds(ids);
         continue;
       }
       if (r.error === 'not_tracking') {
-        this.storage.clear();
+        this.holdQueue('ended_elsewhere');
         this.finishTrip('ended_elsewhere');
         return;
       }
@@ -593,13 +725,21 @@ class Sync {
         source: trip.source,
         durationS: Math.max(0, Math.round((now - trip.since) / 1000)),
         pointsSent: trip.pointsSent,
+        backfilled: trip.backfilled,
         distanceNm: round(trip.distanceM / METERS_PER_NM, 1)
       },
+      tracksAvailable: this.tracksAvailable,
       lastTrip: this.lastTrip,
       notice: this.notice,
+      review: this.review ? { ...this.review, held: this.storage.countHeld() } : null,
       position: r
         ? { hasFix: true, lat: r.lat, lon: r.lon, sogKnots: r.sogKnots === null ? null : round(r.sogKnots, 1), cog: r.cog === null ? null : Math.round(r.cog), moving: this.moving }
         : { hasFix: false },
+      detection: {
+        source: this.detection.source,
+        motion: this.detection.motion,
+        navState: this.navState ? this.navState.value : null
+      },
       seapeople: {
         online: this.online,
         visibility: this.visibility,
@@ -665,6 +805,7 @@ class Sync {
       default:
         parts = [this.phase];
     }
+    if (this.review) parts.push('needs review');
     this.setStatus(parts.filter(Boolean).join(' · '));
   }
 }
@@ -673,6 +814,32 @@ class Sync {
 function isMoving(reading, s) {
   if (reading.sogKnots === null) return true;
   return reading.sogKnots >= (s.minSpeed ?? 1);
+}
+
+/**
+ * Whether the boat counts as under way or stopped for ENDING a trip (and
+ * re-arming Auto), and where that came from. Chosen automatically:
+ *   - a fresh navigation.state (e.g. from signalk-autostate) that clearly
+ *     says under way or stopped decides (classifyNavState) — so an anchor
+ *     alarm or engine-off "anchored"/"moored" ends a trip even with current,
+ *     and "sailing" while drifting on watch keeps it open;
+ *   - otherwise speed against minSpeed decides: no state published, a stale
+ *     one (older than STATE_MAX_AGE_MS), or one that says neither (e.g.
+ *     "not under command").
+ * A state without a timestamp counts as fresh. Starting trips never uses
+ * this — see updateTripMotion().
+ * No usable state and no GPS reading -> null (no information).
+ *
+ * @returns {{ motion: 'underway'|'stopped'|null, source: 'state'|'speed'|null }}
+ */
+function endMotion(reading, navState, s, now) {
+  if (navState) {
+    const fresh = navState.timestamp === null || now - navState.timestamp <= STATE_MAX_AGE_MS;
+    const motion = fresh ? classifyNavState(navState.value) : 'neutral';
+    if (motion !== 'neutral') return { motion, source: 'state' };
+  }
+  if (!reading) return { motion: null, source: null };
+  return { motion: isMoving(reading, s) ? 'underway' : 'stopped', source: 'speed' };
 }
 
 /**
@@ -707,4 +874,6 @@ function capitalize(s) {
 module.exports = Sync;
 module.exports.shouldRecord = shouldRecord;
 module.exports.isMoving = isMoving;
+module.exports.endMotion = endMotion;
+module.exports.STATE_MAX_AGE_MS = STATE_MAX_AGE_MS;
 module.exports.TICK_MS = TICK_MS;

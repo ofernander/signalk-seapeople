@@ -67,3 +67,44 @@ test('out-of-range or missing lat/lon fail', () => {
   assert.equal(validLatLon(undefined, 0), false);
   assert.equal(validLatLon(0, NaN), false);
 });
+
+// --- navigation.state ----------------------------------------------------------
+
+const { toNavState, classifyNavState } = require('../plugin/lib/collector');
+
+test('navigation.state leaf object gives value and timestamp in ms', () => {
+  assert.deepEqual(
+    toNavState({ value: 'sailing', timestamp: '2026-12-02T10:00:00.000Z', $source: 'autostate' }),
+    { value: 'sailing', timestamp: Date.parse('2026-12-02T10:00:00.000Z') }
+  );
+});
+
+test('a bare navigation.state string has no timestamp', () => {
+  assert.deepEqual(toNavState('moored'), { value: 'moored', timestamp: null });
+});
+
+test('missing, empty or unparseable navigation.state', () => {
+  assert.equal(toNavState(null), null);
+  assert.equal(toNavState(undefined), null);
+  assert.equal(toNavState({ value: '' }), null);
+  assert.equal(toNavState({ value: 5 }), null);
+  assert.deepEqual(toNavState({ value: 'anchored', timestamp: 'garbage' }), { value: 'anchored', timestamp: null });
+});
+
+test('sailing, motoring and working states count as under way', () => {
+  for (const v of ['sailing', 'motoring', 'fishing', 'towing < 200m', 'pilotage', 'restricted manouverability']) {
+    assert.equal(classifyNavState(v), 'underway', v);
+  }
+});
+
+test('anchored, moored, not-under-way and aground count as stopped', () => {
+  for (const v of ['anchored', 'moored', 'not-under-way', 'aground']) {
+    assert.equal(classifyNavState(v), 'stopped', v);
+  }
+});
+
+test('not under command, ais-sart and unknown values are neutral', () => {
+  for (const v of ['not under command', 'ais-sart', 'not defined (example)', 'drifting']) {
+    assert.equal(classifyNavState(v), 'neutral', v);
+  }
+});

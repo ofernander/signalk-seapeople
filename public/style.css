@@ -181,6 +181,7 @@ h2 {
 }
 
 .stop-panel { margin-top: 16px; text-align: center; }
+.review-panel { margin-bottom: 16px; text-align: center; border-color: var(--warn); }
 .stop-choices { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 14px 0 4px; }
 
 .grid {

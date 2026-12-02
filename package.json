@@ -20,6 +20,10 @@
     "appIcon": "./assets/icon-128.png",
     "screenshots": [
       "./assets/screenshots/main.png"
+    ],
+    "recommends": [
+      "@signalk/tracks-plugin",
+      "@meri-imperiumi/signalk-autostate"
     ]
   },
   "files": [
