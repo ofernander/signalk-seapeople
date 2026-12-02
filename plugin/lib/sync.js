@@ -38,6 +38,11 @@
  *
  * A restart mid-trip resumes the same trip: GET /tracking reports
  * heldByThisKey, so the plugin keeps no trip state of its own on disk.
+ * Until SeaPeople answers (phase 'unknown', e.g. restarted while offline),
+ * positions are recorded provisionally: kept if this key turns out to hold
+ * the trip, deleted otherwise — so a restart without signal loses nothing.
+ * Points queued before the restart for a trip that has since ended elsewhere
+ * go to review rather than being cleared by the next trip.
  *
  * Optional gap fill (trackfill.js): when a Signal K Track API provider such as
  * @signalk/tracks-plugin is installed, positions the plugin did not record are
@@ -100,6 +105,7 @@ class Sync {
     this.ending = null;      // { save, visibility } while phase is 'ending'
     this.lastTrip = null;    // { outcome, visibility, endedAt, pointsSent, distanceNm }
     this.pendingFill = null; // { from, to } ms window to read from the Track API
+    this.provisional = null; // while 'unknown': { ids, from, queuedBefore } of points recorded before SeaPeople answered
     this.review = typeof this.storage.getReview === 'function' ? this.storage.getReview() : null;
     this.tracksAvailable = null; // null until a fill is tried
     this.notice = null;      // { code, message } for the webapp, e.g. trip too short to save
@@ -275,8 +281,16 @@ class Sync {
       if (this.stopped) return;
     }
 
-    if (reading && (this.phase === 'starting' || this.phase === 'in_trip') && shouldRecord(this, reading, s, now)) {
-      this.record(reading, now);
+    const recording = this.phase === 'starting' || this.phase === 'in_trip' || this.phase === 'unknown';
+    if (reading && recording && shouldRecord(this, reading, s, now)) {
+      if (this.phase === 'unknown') {
+        // Not yet known whether a trip is running (SeaPeople unreachable since
+        // start): record provisionally; resolvePhase() keeps or drops these.
+        if (!this.provisional) this.provisional = { ids: [], from: now, queuedBefore: this.storage.newestPendingMs() };
+        this.provisional.ids.push(this.record(reading, now));
+      } else {
+        this.record(reading, now);
+      }
     }
 
     if (this.now() >= this.nextNetAt) {
@@ -361,6 +375,7 @@ class Sync {
     this.lastRecordAt = now;
     if (reading.cog !== null) this.lastCourse = reading.cog;
     this.app.debug(`[Sync] recorded point ${id} (${this.moving ? 'moving' : 'stationary'}) at ${reading.lat.toFixed(5)}, ${reading.lon.toFixed(5)}`);
+    return id;
   }
 
   // --- Trip transitions ------------------------------------------------------
@@ -457,17 +472,27 @@ class Sync {
     }
     this.applyStatus(r.data);
     const d = r.data;
-    if (d.status === 'tracking' && d.heldByThisKey) {
+    const provisional = this.provisional;
+    this.provisional = null;
+    const heldByUs = d.status === 'tracking' && d.heldByThisKey;
+    if (!heldByUs && this.phase === 'unknown') this.settleUnknownQueue(provisional, d.status === 'tracking' ? 'other_device' : 'ended_elsewhere');
+
+    if (heldByUs) {
       if (this.phase !== 'in_trip') {
         const since = Date.parse(d.trackingSince);
         const now = this.now();
         this.trip = { since: Number.isFinite(since) ? since : now, source: 'resumed', pointsSent: 0, backfilled: 0, distanceM: 0, lastLat: null, lastLon: null };
         this.phase = 'in_trip';
-        // Fill the time the plugin was down: from SeaPeople's last position, or
-        // our newest queued point if later (that one is still to be sent).
+        // Provisional points belong to this trip and stay queued. Fill the time
+        // the plugin was down: from SeaPeople's last position, or our newest
+        // point queued before the restart if later, up to the first
+        // provisional point (or now).
         const lastAt = Date.parse(d.lastPositionAt);
-        const from = Math.max(Number.isFinite(lastAt) ? lastAt : this.trip.since, this.storage.newestPendingMs() || 0);
-        if (from < now) this.pendingFill = { from, to: now };
+        const queuedBefore = provisional ? provisional.queuedBefore : this.storage.newestPendingMs();
+        const from = Math.max(Number.isFinite(lastAt) ? lastAt : this.trip.since, queuedBefore || 0);
+        const to = provisional ? provisional.from : now;
+        if (from < to) this.pendingFill = { from, to };
+        if (provisional) this.app.debug(`[Sync] kept ${provisional.ids.length} point(s) recorded while SeaPeople was unreachable`);
         this.app.debug('[Sync] resuming trip held by this key');
       }
     } else if (d.status === 'tracking') {
@@ -477,6 +502,20 @@ class Sync {
     } else {
       this.phase = 'idle';
     }
+  }
+
+  /**
+   * SeaPeople answered for the first time and this key holds no trip: drop the
+   * provisional points (no trip was running), and send anything queued from
+   * before the restart — a trip that ended while the plugin was down — to
+   * review instead of letting the next trip clear it.
+   */
+  settleUnknownQueue(provisional, reason) {
+    if (provisional && provisional.ids.length) {
+      this.storage.deleteIds(provisional.ids);
+      this.app.debug(`[Sync] dropped ${provisional.ids.length} provisional point(s): no trip was running`);
+    }
+    if (this.storage.countPending() > 0) this.holdQueue(reason);
   }
 
   /** Queue positions the Track API has for the pending window. Local, no network. */
@@ -785,7 +824,7 @@ class Sync {
 
     switch (this.phase) {
       case 'unknown':
-        parts = [offline ? 'Offline · cannot reach SeaPeople' : 'Checking SeaPeople…'];
+        parts = [offline ? 'Offline · cannot reach SeaPeople' : 'Checking SeaPeople…', pendingText];
         break;
       case 'idle':
         parts = [this.hadFix ? 'Idle' : 'Waiting for GPS position…', auto, this.lastTrip ? `last trip ${this.lastTrip.outcome.replace('_', ' ')}` : null];

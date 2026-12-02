@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+- Auto starts trips by speed, so departures are picked up within a couple of minutes.
+- Auto ends trips using your boat's navigation state when it publishes one (for example from Signal K Autostate): an anchor alarm or engine off at the dock ends the trip even with current running, and drifting on watch keeps it open. Otherwise speed decides, as before.
+- Fills in missed positions from the Signal K tracks plugin when it's installed: the start of an Auto trip back to the dock, and any time SignalK was restarting mid-trip.
+- Restarting SignalK without signal mid-trip no longer leaves a gap: positions are recorded straight away and kept once SeaPeople confirms the trip is still running.
+- If a trip is ended in the SeaPeople app or another device takes over before everything was sent, the unsent positions are kept and a **Needs review** card lets you save them as a trip or discard them.
+- Saved trips now default to **Everyone** (public). Change **Default trip visibility** in Settings if you prefer Private or Following.
+- New "Nav state" and "Filled from tracks" rows in the webapp.
+- Recommends the Signal K tracks plugin and Signal K Autostate in the App Store.
+- README: how Auto starts and ends trips, settings, privacy and troubleshooting.
+
 ## 0.1.0
 
 First release.

@@ -1,6 +1,6 @@
 {
   "name": "signalk-seapeople",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "SignalK plugin and webapp that publishes vessel trips to SeaPeople via the SeaPeople Tracking API",
   "main": "plugin/index.js",
   "engines": {

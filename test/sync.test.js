@@ -187,11 +187,12 @@ test('startup while another device tracks: stand down, re-check later', async ()
   assert.equal(sync.phase, 'idle');
 });
 
-test('startup offline: stays unknown and retries', async () => {
-  const { sync, app } = makeSync({ script: { status: [err(0, 'network'), IDLE] } });
+test('startup offline: stays unknown, retries, and records provisionally', async () => {
+  const { sync, app, storage } = makeSync({ script: { status: [err(0, 'network'), IDLE] } });
   await sync.tick();
   assert.equal(sync.phase, 'unknown');
-  assert.equal(app.statuses.at(-1), 'Offline · cannot reach SeaPeople');
+  assert.equal(storage.countPending(), 1);
+  assert.equal(app.statuses.at(-1), 'Offline · cannot reach SeaPeople · 1 point(s) pending');
 });
 
 // --- Manual start / stop -------------------------------------------------------
@@ -852,4 +853,70 @@ test('an open review survives a restart (read from storage)', async () => {
 test('status line says needs review', async () => {
   const { app } = await withHeld();
   assert.match(app.statuses.at(-1), /needs review$/);
+});
+
+// --- Restart while offline: provisional recording -------------------------------------
+
+const OFFLINE = err(0, 'network');
+const heldAt = (lastPositionAt) => ok({ status: 'tracking', trackingSince: new Date(0).toISOString(), pointCount: 10, lastPositionAt, heldByThisKey: true, visibility: 'live' });
+
+test('restart offline mid-trip: provisional points are kept and sent once this key holds the trip', async () => {
+  const { sync, storage, client, advance } = makeSync({ script: { status: [OFFLINE, OFFLINE, heldAt(null)] } });
+  await sync.tick();                 // offline: provisional point 1
+  await advance(MIN);                // still offline: provisional point 2
+  assert.equal(storage.countPending(), 2);
+  await advance(MIN);                // SeaPeople answers: our trip
+  assert.equal(sync.phase, 'in_trip');
+  assert.equal(sync.getState().trip.source, 'resumed');
+  await advance(5_000);
+  const sent = client.called('uploadPositions').reduce((n, c) => n + c.arg.length, 0);
+  assert.ok(sent >= 2, `provisional points uploaded (sent ${sent})`);
+});
+
+test('restart offline, then no trip running: provisional points are dropped', async () => {
+  const { sync, storage, advance } = makeSync({ script: { status: [OFFLINE, IDLE] } });
+  await sync.tick();
+  assert.equal(storage.countPending(), 1);
+  await advance(MIN);
+  assert.equal(sync.phase, 'idle');
+  assert.equal(storage.countPending(), 0);
+  assert.equal(storage.countHeld(), 0);
+  assert.equal(sync.getState().review, null);
+});
+
+test('points queued before the restart for a trip that ended meanwhile go to review', async () => {
+  const { sync, storage, advance } = makeSync({ script: { status: [OFFLINE, IDLE] } });
+  storage.addPoint({ ...MOVING, t: '2026-11-30T11:00:00.000Z' });   // left over from before the restart
+  await sync.tick();                                                // + 1 provisional
+  await advance(MIN);
+  assert.equal(storage.countPending(), 0);
+  assert.equal(storage.countHeld(), 1, 'only the pre-restart point is held');
+  assert.equal(sync.getState().review.reason, 'ended_elsewhere');
+});
+
+test('restart offline, then another device is tracking: provisional dropped, leftovers held', async () => {
+  const { sync, storage, advance } = makeSync({ script: { status: [OFFLINE, OTHER] } });
+  storage.addPoint({ ...MOVING, t: '2026-11-30T11:00:00.000Z' });
+  await sync.tick();
+  await advance(MIN);
+  assert.equal(sync.phase, 'other_device');
+  assert.equal(storage.countPending(), 0);
+  assert.equal(storage.countHeld(), 1);
+  assert.equal(sync.getState().review.reason, 'other_device');
+});
+
+test('online at startup: nothing is recorded provisionally', async () => {
+  const { sync, storage } = makeSync();          // first status is IDLE
+  await sync.tick();
+  assert.equal(sync.phase, 'idle');
+  assert.equal(storage.countPending(), 0);
+});
+
+test('resume after an offline restart fills only the time the plugin was down', async () => {
+  const trackfill = fakeFill();
+  const lastAt = new Date(1_000_000 - 10 * MIN).toISOString();
+  const { sync, advance } = makeSync({ trackfill, script: { status: [OFFLINE, heldAt(lastAt)] } });
+  await sync.tick();                 // provisional recording starts at clock 1_000_000
+  await advance(MIN);                // resume
+  assert.deepEqual(trackfill.calls, [{ from: Date.parse(lastAt), to: 1_000_000 }]);
 });
