@@ -97,4 +97,4 @@ Then restart SignalK and follow steps 2 and 3 above.
 ## License
 The plugin code is licensed under [GPL-3.0](LICENSE).
 
-The SeaPeople app icon is © SeaPeople, Inc. and is used to identify the service this plugin connects to. It is not covered by the plugin's license. Icon source: [seapeopleapp.com](https://seapeopleapp.com).
+Not officially endorsed by or affiliated with [seapeopleapp.com](https://seapeopleapp.com).
