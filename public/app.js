@@ -177,7 +177,8 @@
 
     // Header
     $('phase').dataset.phase = s.phase;
-    $('phase-text').textContent = PHASES[s.phase] || s.phase;
+    const offlineAtStart = s.phase === 'unknown' && s.seapeople.online === false;
+    $('phase-text').textContent = offlineAtStart ? 'Offline' : (PHASES[s.phase] || s.phase);
     $('phase-detail').textContent = phaseDetail(s);
 
     // Problems that need the user
@@ -191,10 +192,11 @@
     renderReview(s);
 
     // Controls
-    const inTrip = s.phase === 'in_trip' || s.phase === 'starting';
-    $('btn-start').disabled = busy || inTrip || s.phase === 'ending' || s.phase === 'unknown';
-    $('btn-stop').disabled = busy || !(inTrip || s.phase === 'ending');
-    if (!inTrip && s.phase !== 'ending') $('stop-panel').hidden = true;
+    // Trips start and stop on board; no internet needed.
+    const inTrip = s.phase === 'in_trip';
+    $('btn-start').disabled = busy || inTrip || s.phase === 'other_device';
+    $('btn-stop').disabled = busy || !inTrip;
+    if (!inTrip) $('stop-panel').hidden = true;
     $('auto').disabled = busy;
     $('auto').checked = s.auto;
     $('auto-detail').textContent = autoDetail(s);
@@ -225,6 +227,7 @@
     setText('sp-online', sp.online === null ? 'Not checked yet' : sp.online ? 'Online' : `Offline${sp.lastError ? ` (${sp.lastError})` : ''}`);
     setText('sp-visibility', sp.visibility ? capitalize(sp.visibility) : null);
     setText('up-last', s.upload.lastSentAt ? formatTime(s.upload.lastSentAt) : null);
+    setText('up-waiting', s.waiting.trips);
     setText('up-pending', s.upload.pending + (s.upload.retryInS > 0 && s.upload.pending ? ` (retry in ${s.upload.retryInS}s)` : ''));
 
     // History
@@ -243,7 +246,7 @@
     const what = rv.reason === 'other_device'
       ? 'Another device took over SeaPeople tracking'
       : 'This trip was ended in the SeaPeople app';
-    const idle = s.phase === 'idle';
+    const idle = s.phase !== 'in_trip';
     $('review-text').textContent = `${what} before ${rv.held} position(s) were sent (${formatTime(rv.at)}). ` +
       (idle ? 'Save them as a trip, or discard them.' : 'Saving is available once the current trip has ended.');
     for (const btn of panel.querySelectorAll('[data-review-save]')) {
@@ -256,15 +259,26 @@
 
   function phaseDetail(s) {
     switch (s.phase) {
-      case 'in_trip':
-        return s.position.hasFix && !s.position.moving ? 'Stopped — trip still running' : '';
-      case 'starting':
-        return 'Waiting for SeaPeople to confirm. Positions are being stored.';
-      case 'ending':
-        return s.seapeople.online === false ? 'SeaPeople is unreachable — will retry.' : '';
+      case 'in_trip': {
+        const parts = [];
+        if (s.position.hasFix && !s.position.moving) parts.push('Stopped — trip still running.');
+        if (s.trip && !s.trip.onSeaPeople) {
+          parts.push(s.waiting.trips
+            ? `Recorded on board; uploads after ${s.waiting.trips} earlier trip(s).`
+            : 'Recorded on board; uploads when SeaPeople is reachable.');
+        }
+        return parts.join(' ');
+      }
+      case 'idle':
+        return s.waiting.trips ? `${s.waiting.trips} trip(s) recorded on board, waiting to upload.` : '';
       case 'other_device':
-        return 'Another device is tracking on SeaPeople. No positions are sent until that trip ends.';
+        return 'Another device is tracking on SeaPeople. No new trips start until that trip ends.';
       case 'unknown':
+        if (s.seapeople.online === false) {
+          return s.waiting.trips
+            ? `SeaPeople can't be reached. ${s.waiting.trips} trip(s) recorded on board, waiting to upload.`
+            : "SeaPeople can't be reached. Trips still start and stop on board.";
+        }
         return 'Connecting to SeaPeople…';
       default:
         return '';
@@ -314,8 +328,8 @@
       $('stop-panel').hidden = true;
       const body = save ? { save: true, visibility: btn.dataset.visibility } : { save: false };
       const r = await command('POST', '/trip/stop', body);
-      if (r.ok && r.data.phase === 'ending') {
-        flash('SeaPeople could not be reached. The trip will be ended as soon as it is back.', 'info');
+      if (r.ok && r.data.queued) {
+        flash('Trip stopped and kept on board. It will be uploaded and saved when SeaPeople is reachable.', 'info');
       }
     });
 

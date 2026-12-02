@@ -177,3 +177,62 @@ test('held points and the review record survive close and reopen', () => {
   assert.equal(reopened.countHeld(), 0);
   cleanup(reopened, dir);
 });
+
+// --- Trips -----------------------------------------------------------------------
+
+test('trips: open, update, stop, oldest first, and delete with their points', () => {
+  const { storage, dir } = freshStorage();
+  const a = storage.createTrip({ since: 1000, source: 'manual' });
+  assert.deepEqual(storage.getOpenTrip().id, a);
+  storage.addPoint(point(1), a);
+  storage.updateTrip(a, { endedAt: 2000, save: true, visibility: 'everyone', manual: true, distanceM: 1852, pointsSent: 3 });
+  assert.equal(storage.getOpenTrip(), null);
+  const b = storage.createTrip({ since: 3000, source: 'auto' });
+  storage.addPoint(point(2), b);
+
+  const t = storage.getTrip(a);
+  assert.equal(t.save, true);
+  assert.equal(t.manual, true);
+  assert.equal(t.visibility, 'everyone');
+  assert.equal(t.sync, 'pending');
+  assert.equal(storage.getOldestTrip().id, a);
+  assert.equal(storage.countWaitingTrips(), 1);
+  assert.equal(storage.countPending(a), 1);
+  assert.equal(storage.getPending(10, b)[0].lat, 2, 'per-trip pending');
+
+  storage.deleteTrip(a);
+  assert.equal(storage.getTrip(a), null);
+  assert.equal(storage.countPending(a), 0, 'its points went with it');
+  assert.equal(storage.countPending(b), 1, 'other trips untouched');
+  cleanup(storage, dir);
+});
+
+test('trips: holdPoints holds one trip, unholdAll moves held points into a trip', () => {
+  const { storage, dir } = freshStorage();
+  const a = storage.createTrip({ since: 1, source: 'manual' });
+  const b = storage.createTrip({ since: 2, source: 'manual' });
+  storage.addPoint(point(1), a);
+  storage.addPoint(point(2), b);
+  assert.equal(storage.holdPoints(a), 1);
+  assert.equal(storage.countPending(), 1);
+  storage.unholdAll(b);
+  assert.equal(storage.countPending(b), 2);
+  cleanup(storage, dir);
+});
+
+test('a 0.2.0 database gets a trip_id column; its points are orphans until assigned', () => {
+  const { storage, dir } = freshStorage();
+  // Recreate the 0.2.0 points table (no trip_id) and reopen.
+  storage.db.exec('DROP TABLE points');
+  storage.db.exec('CREATE TABLE points (id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, sog REAL, cog REAL)');
+  storage.db.prepare('INSERT INTO points (t, lat, lon) VALUES (?, ?, ?)').run('2026-11-30T12:00:00.000Z', 1, 2);
+  storage.close();
+  const reopened = new Storage({ debug: () => {}, error: () => {}, getDataDirPath: () => dir });
+  assert.ok(reopened.init());
+  assert.equal(reopened.countOrphans(), 1);
+  const id = reopened.createTrip({ since: 1, source: 'resumed' });
+  reopened.assignOrphans(id);
+  assert.equal(reopened.countOrphans(), 0);
+  assert.equal(reopened.countPending(id), 1);
+  cleanup(reopened, dir);
+});

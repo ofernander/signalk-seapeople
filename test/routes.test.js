@@ -261,7 +261,7 @@ test('POST /api/review/save explains a refusal', async () => {
   const { call, cleanup } = setup({ sync });
   const res = await call('POST /api/review/save', {});
   assert.equal(res.statusCode, 409);
-  assert.match(res.body.message, /Finish the current trip/);
+  assert.match(res.body.message, /Stop the current trip/);
   cleanup();
 });
 
@@ -270,5 +270,14 @@ test('POST /api/review/discard discards', async () => {
   const res = await call('POST /api/review/discard', {});
   assert.equal(res.statusCode, 200);
   assert.deepEqual(sync.calls, [['discardHeld']]);
+  cleanup();
+});
+
+test('POST /api/trip/stop passes on queued when the trip waits on board', async () => {
+  const sync = fakeSync({ stopTrip: async () => ({ ok: true, phase: 'idle', queued: true }) });
+  const { call, cleanup } = setup({ sync });
+  const res = await call('POST /api/trip/stop', { save: true });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.queued, true);
   cleanup();
 });

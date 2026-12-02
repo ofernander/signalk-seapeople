@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Trips work fully offline: start and stop as many trips as you like with no internet. Each is kept on board with its own save choice and uploaded and saved, oldest first, when SeaPeople is reachable. Previously a trip started and stopped offline was lost, and trips after one that ended offline weren't recorded.
+- A trip that was running when SignalK restarted carries straight on, with or without internet.
+- New "Trips waiting" row in the webapp, and the header shows Offline when SeaPeople can't be reached.
+
 ## 0.2.0
 
 - Auto starts trips by speed, so departures are picked up within a couple of minutes.

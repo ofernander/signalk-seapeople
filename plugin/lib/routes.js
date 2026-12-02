@@ -39,7 +39,7 @@ function registerRoutes(router, getContext) {
     if (!r.ok) {
       const message = r.error === 'tracking_on_other_device'
         ? 'Another device is tracking on SeaPeople. End the trip there first.'
-        : 'A trip is still ending. Try again in a moment.';
+        : `The trip could not be started (${r.error}).`;
       return [409, { error: r.error, message, state: snapshot(sync, settings) }];
     }
     return [200, { ok: true, phase: r.phase, state: snapshot(sync, settings) }];
@@ -60,7 +60,8 @@ function registerRoutes(router, getContext) {
       const message = state.notice ? state.notice.message : 'The trip could not be saved.';
       return [409, { error: r.error, message, phase: r.phase, state }];
     }
-    return [200, { ok: true, phase: r.phase, state }];
+    // queued: no SeaPeople right now — the trip waits on board and is saved later.
+    return [200, { ok: true, phase: r.phase, queued: !!r.queued, state }];
   }, { body: true }));
 
   at('readwrite').put('/api/auto', handler(getContext, async ({ sync, settings }, body) => {
@@ -74,7 +75,7 @@ function registerRoutes(router, getContext) {
 
   const REVIEW_ERRORS = {
     nothing_held: 'There are no held positions to save.',
-    trip_active: 'Finish the current trip first, then save the held positions.',
+    trip_active: 'Stop the current trip first, then save the held positions.',
     tracking_on_other_device: 'Another device is tracking on SeaPeople. End the trip there first.'
   };
 
@@ -88,7 +89,7 @@ function registerRoutes(router, getContext) {
       const message = REVIEW_ERRORS[r.error] || `SeaPeople could not start a trip (${r.error}). Try again later.`;
       return [409, { error: r.error, message, phase: r.phase, state }];
     }
-    return [200, { ok: true, phase: r.phase, state }];
+    return [200, { ok: true, phase: r.phase, queued: !!r.queued, state }];
   }, { body: true }));
 
   at('readwrite').post('/api/review/discard', handler(getContext, async ({ sync, settings }) => {

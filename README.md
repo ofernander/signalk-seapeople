@@ -7,7 +7,7 @@ Share your voyages on [SeaPeople](https://seapeopleapp.com) straight from your b
 - **Start and stop trips** with one tap. When you stop, save the trip to your SeaPeople logbook as Private, Following or Everyone, or discard it.
 - **Auto mode** starts a trip once you get under way and ends it after you've been stopped for a while. It uses your boat's navigation state when available, otherwise speed.
 - **Live tracking**: your position reaches SeaPeople about once a minute while a trip is running, with extra points in turns so tacks and gybes show up properly.
-- **Works offline**: positions are stored on board while you're out of signal and sent when you're back online.
+- **Works offline**: start and stop trips with no signal at all. Every trip is kept on board and uploaded in order when you're back online, and shows in your logbook on the day you sailed it.
 - **Fills gaps** from the Signal K tracks plugin when it's installed, so a trip starts at the dock and survives a SignalK restart.
 - **Nothing lost quietly**: if a trip is ended in the SeaPeople app or another device takes over, unsent positions are kept for you to save or discard.
 - **Live trip stats**: speed, distance, trip time, and what's been sent to and stored by SeaPeople.
@@ -48,7 +48,8 @@ You can use both: Start and Stop always work, even with Auto on. After you stop 
 **Good to know**
 - SeaPeople allows one tracking session per account. If your phone app is already tracking, the plugin waits and never takes over.
 - SeaPeople needs at least two positions it keeps to save a trip, and it doesn't keep positions under 0.5 knots on the track line. A trip that never left the dock can't be saved: if you stopped it yourself, the plugin tells you and keeps it running so you can carry on or discard it; if Auto ended it, it's discarded.
-- Restarting SignalK mid-trip carries on with the same trip, even without signal: positions are recorded until SeaPeople can be reached again.
+- Restarting SignalK mid-trip carries on with the same trip, even without signal.
+- With no internet, trips start and stop on board as usual. Each is uploaded and saved, oldest first, once SeaPeople can be reached. The webapp shows how many trips are waiting.
 - Trip names, photos and notes are added in the SeaPeople app after the trip is saved.
 
 ### Needs review
