@@ -931,3 +931,19 @@ test('status line says needs review', async () => {
   const { app } = await withHeld();
   assert.match(app.statuses.at(-1), /needs review$/);
 });
+
+test('GPS feed stops mid-trip: trip stays open, nothing recorded, resumes on a fresh fix', async () => {
+  const { sync, storage, advance } = makeSync({ settings: { auto: true }, script: { status: [OFFLINE] } });
+  await sync.tick();
+  await sync.startTrip();
+  await advance(MIN);
+  const open = storage.getOpenTrip();
+  const before = storage.countPending(open.id);
+  assert.ok(before >= 1);
+  await advance(MIN, null);                            // collector reports no fresh position
+  for (let i = 0; i < 40; i++) await advance(MIN);     // longer than tripEndDelay (30 min)
+  assert.equal(storage.getOpenTrip().id, open.id, 'Auto did not end the trip');
+  assert.equal(storage.countPending(open.id), before, 'nothing recorded during the outage');
+  await advance(5000, MOVING);
+  assert.equal(storage.countPending(open.id), before + 1, 'first fresh fix recorded straight away');
+});

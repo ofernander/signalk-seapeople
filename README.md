@@ -49,6 +49,7 @@ You can use both: Start and Stop always work, even with Auto on. After you stop 
 - SeaPeople allows one tracking session per account. If your phone app is already tracking, the plugin waits and never takes over.
 - SeaPeople needs at least two positions it keeps to save a trip, and it doesn't keep positions under 0.5 knots on the track line. A trip that never left the dock can't be saved: if you stopped it yourself, the plugin tells you and keeps it running so you can carry on or discard it; if Auto ended it, it's discarded.
 - Restarting SignalK mid-trip carries on with the same trip, even without signal.
+- Positions are stamped with your GPS time when SignalK has it, so a wrong clock on the SignalK server doesn't put your trip on the wrong date. If the GPS stops updating, recording pauses and picks up with the next good fix; the track joins the gap with a straight line.
 - With no internet, trips start and stop on board as usual. Each is uploaded and saved, oldest first, once SeaPeople can be reached. The webapp shows how many trips are waiting.
 - Trip names, photos and notes are added in the SeaPeople app after the trip is saved.
 

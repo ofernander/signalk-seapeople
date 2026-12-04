@@ -9,47 +9,95 @@
  * Values outside the API's documented ranges are omitted (sog, cog) or reject
  * the reading (lat, lon) rather than being sent: a single out-of-range point
  * could fail a whole buffered batch with 400 invalid_body.
+ *
+ * Time: a point is stamped with the GPS time (navigation.datetime) while that
+ * keeps advancing, otherwise the system clock. A position whose SignalK
+ * timestamp has stopped changing means the GPS feed has stopped: the reading
+ * is treated as missing, so recording pauses and resumes with the next fresh
+ * fix. getSelfPath returns the stored leaf { value, $source, timestamp }
+ * (signalk-server packages/server-api/src/fullsignalk.ts).
  */
 
 const MS_TO_KNOTS = 1.94384;
 const RAD_TO_DEG = 180 / Math.PI;
 const SOG_MAX_MS = 100; // API: sog 0..100 m/s
+const STALE_MS = 30 * 1000; // a feed unchanged this long has stopped (elapsed time only)
+
+/**
+ * Remembers when a feed last changed. Measures elapsed time on the system
+ * clock, which is reliable for durations even when its absolute time is off.
+ */
+class Freshness {
+  constructor() {
+    this.key = undefined;
+    this.changedAt = null;
+  }
+
+  /** True when `key` changed now or within STALE_MS. */
+  isFresh(key, now) {
+    if (key !== this.key) {
+      this.key = key;
+      this.changedAt = now;
+      return true;
+    }
+    return now - this.changedAt < STALE_MS;
+  }
+}
 
 class Collector {
-  constructor(app, options) {
+  /**
+   * @param {object} app
+   * @param {object} options
+   * @param {{ now?: () => number }} [deps]  clock for elapsed-time checks (tests)
+   */
+  constructor(app, options, { now = Date.now } = {}) {
     this.app = app;
     this.options = options;
+    this.now = now;
+    this.positionFeed = new Freshness();
+    this.timeFeed = new Freshness();
+    this.timeSource = null; // 'gps' | 'system', for the debug log on change
   }
 
   /**
-   * Read the current self value at a SignalK path. Returns the raw value or
-   * null if unavailable.
+   * Read a self path as { value, timestamp }. A bare value (no leaf) has a
+   * null timestamp. Unavailable -> { value: null, timestamp: null }.
    */
-  getValue(path) {
+  getLeaf(path) {
     try {
-      const value = this.app.getSelfPath(path);
-      // getSelfPath may return the value directly or wrapped as { value: ... }
-      if (value && typeof value === 'object' && 'value' in value) {
-        return value.value;
+      const leaf = this.app.getSelfPath(path);
+      if (leaf && typeof leaf === 'object' && 'value' in leaf) {
+        return { value: leaf.value ?? null, timestamp: leaf.timestamp ?? null };
       }
-      return value ?? null;
+      return { value: leaf ?? null, timestamp: null };
     } catch (error) {
       this.app.debug(`[Collector] error reading ${path}: ${error.message}`);
-      return null;
+      return { value: null, timestamp: null };
     }
   }
 
+  /** Current self value at a SignalK path, or null if unavailable. */
+  getValue(path) {
+    return this.getLeaf(path).value;
+  }
+
   /**
-   * Current reading, or null when there is no valid position.
-   * Timestamp is the system clock (see WORK_LOG decision 3).
+   * Current reading, or null when there is no valid, fresh position.
    *
    * @returns {{ t: string, lat: number, lon: number, sog: number|null,
    *             cog: number|null, sogKnots: number|null } | null}
    */
   collect() {
-    const position = this.getValue(this.options.positionPath || 'navigation.position');
+    const now = this.now();
+    const leaf = this.getLeaf(this.options.positionPath || 'navigation.position');
+    const position = leaf.value;
     if (!position || !validLatLon(position.latitude, position.longitude)) {
       this.app.debug('[Collector] no valid position available');
+      return null;
+    }
+    // A leaf without a timestamp can't be judged; treat it as fresh.
+    if (leaf.timestamp !== null && !this.positionFeed.isFresh(leaf.timestamp, now)) {
+      this.app.debug(`[Collector] position not updated for ${STALE_MS / 1000}s — GPS feed stopped`);
       return null;
     }
 
@@ -57,13 +105,29 @@ class Collector {
     const cog = toCogDegrees(this.getValue('navigation.courseOverGroundTrue'));
 
     return {
-      t: new Date().toISOString(),
+      t: this.pointTime(now),
       lat: position.latitude,
       lon: position.longitude,
       sog,
       cog,
       sogKnots: sog === null ? null : sog * MS_TO_KNOTS
     };
+  }
+
+  /**
+   * GPS time while navigation.datetime keeps advancing, otherwise the system
+   * clock. Always toISOString() form: storage orders points by this text.
+   */
+  pointTime(now) {
+    const { value } = this.getLeaf('navigation.datetime');
+    const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+    const gps = Number.isFinite(ms) && this.timeFeed.isFresh(value, now);
+    const source = gps ? 'gps' : 'system';
+    if (source !== this.timeSource) {
+      this.app.debug(`[Collector] point time from ${gps ? 'GPS (navigation.datetime)' : 'system clock'}`);
+      this.timeSource = source;
+    }
+    return new Date(gps ? ms : now).toISOString();
   }
 
   /**
@@ -154,3 +218,4 @@ module.exports.toCogDegrees = toCogDegrees;
 module.exports.MS_TO_KNOTS = MS_TO_KNOTS;
 module.exports.toNavState = toNavState;
 module.exports.classifyNavState = classifyNavState;
+module.exports.STALE_MS = STALE_MS;
