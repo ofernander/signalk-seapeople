@@ -46,7 +46,7 @@ header {
   gap: 12px;
   margin-bottom: 20px;
 }
-.logo { width: 52px; height: 52px; justify-self: start; }
+.logo { width: 52px; height: 52px; justify-self: start; border-radius: 22%; }
 h1 {
   font-family: var(--serif);
   font-weight: 400;
