@@ -31,13 +31,6 @@ module.exports = {
       default: 500,
       minimum: 1,
       maximum: 1000
-    },
-
-    telemetry: {
-      type: 'boolean',
-      title: 'Send anonymous usage statistics',
-      description: 'See "Usage statistics" in the README.',
-      default: true
     }
   }
 };

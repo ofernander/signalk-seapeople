@@ -72,7 +72,7 @@ Settings are in the webapp, under **Settings**. Changing them needs a SignalK ad
 
 **Privacy:** trips are saved as **Everyone** (public) by default. Change **Default trip visibility** to Private or Following if you'd rather publish them yourself from the SeaPeople app. Whether your boat shows on the live map is your SeaPeople **Live / Hidden** setting, which the plugin doesn't change.
 
-The API key, the advanced position path and batch size, and the usage statistics switch are in **Plugin Config**.
+The API key, and the advanced position path and batch size, are in **Plugin Config**.
 
 ## Troubleshooting
 | What you see | What to check |
@@ -95,22 +95,6 @@ cd ~/.signalk
 npm link signalk-seapeople
 ```
 Then restart SignalK and follow steps 2 and 3 above.
-
-## Usage statistics / Telemetry
-Out of mostly pure curiosity this app collects and sends anonymous usage statistics which includes the following.
-
-What is sent:
-- A random ID generated on first run (not derived from your vessel or device)
-- The plugin version and the Signal K server version
-- Node.js major version, operating system and CPU architecture
-- App specific settings
-- IP address which used for anti-abuse purposes but is not associated/connected with any collected data points
-
-What is **not** sent: vessel name, MMSI, location data/position, your SeaPeople account/user name, API key, or ANY other personal data.
-
-Data collected is never given to a 3rd party in any form. 
-
->**To turn telemetry off: in the SignalK admin, open **Plugin Config** → **SignalK-SeaPeople** and untick **Send anonymous usage statistics**.**
 
 ## License
 The plugin code is licensed under [GPL-3.0](LICENSE).
