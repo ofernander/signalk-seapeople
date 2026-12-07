@@ -36,7 +36,7 @@ module.exports = {
     telemetry: {
       type: 'boolean',
       title: 'Send anonymous usage statistics',
-      description: 'Once a day: a random install ID, the plugin and Signal K versions, and which features are switched on. Never your position, vessel or SeaPeople account. See "Usage statistics" in the README.',
+      description: 'See "Usage statistics" in the README.',
       default: true
     }
   }
