@@ -31,6 +31,13 @@ module.exports = {
       default: 500,
       minimum: 1,
       maximum: 1000
+    },
+
+    telemetry: {
+      type: 'boolean',
+      title: 'Send anonymous usage statistics',
+      description: 'Once a day: a random install ID, the plugin and Signal K versions, and which features are switched on. Never your position, vessel or SeaPeople account. See "Usage statistics" in the README.',
+      default: true
     }
   }
 };
