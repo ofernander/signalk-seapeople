@@ -97,7 +97,7 @@ npm link signalk-seapeople
 Then restart SignalK and follow steps 2 and 3 above.
 
 ## Usage statistics / Telemetry
-For my own interest and mostly pure curiosity this app collects and sends anonymous usage statistics which includes the following.
+Out of mostly pure curiosity this app collects and sends anonymous usage statistics which includes the following.
 
 What is sent:
 - A random ID generated on first run (not derived from your vessel or device)
@@ -108,7 +108,9 @@ What is sent:
 
 What is **not** sent: vessel name, MMSI, location data/position, your SeaPeople account/user name, API key, or ANY other personal data.
 
-To turn this off: in the SignalK admin, open **Plugin Config** → **SignalK-SeaPeople** and untick **Send anonymous usage statistics**.
+Data collected is never given to a 3rd party in any form. 
+
+>**To turn telemetry off: in the SignalK admin, open **Plugin Config** → **SignalK-SeaPeople** and untick **Send anonymous usage statistics**.**
 
 ## License
 The plugin code is licensed under [GPL-3.0](LICENSE).
