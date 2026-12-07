@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- Uses the official SeaPeople app icon in place of auto generated icon.
+
 ## 0.3.0
 
 - Trips work fully offline: start and stop as many trips as you like with no internet. Each is kept on board with its own save choice and uploaded and saved, oldest first, when SeaPeople is reachable. Previously a trip started and stopped offline was lost, and trips after one that ended offline weren't recorded.
@@ -7,7 +11,6 @@
 - New "Trips waiting" row in the webapp, and the header shows Offline when SeaPeople can't be reached.
 - Positions use GPS time (navigation.datetime) when it's available, instead of the SignalK server's clock.
 - If the GPS stops updating, recording pauses instead of repeating the last position, and resumes with the next fresh fix.
-- Anonymous daily usage statistics (install count, versions, which features are on). Turn off with **Send anonymous usage statistics** in Plugin Config. See "Usage statistics" in the README.
 
 ## 0.2.0
 
