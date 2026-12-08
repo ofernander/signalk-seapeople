@@ -133,17 +133,172 @@ test("the file's own sog/cog are kept when valid, derived when out of range", ()
   assert.ok(Math.abs(r.points[2].cog) < 1e-9);
 });
 
-test('a derived speed over 100 m/s (GPS jump) is left out', () => {
+// --- GPS jumps -----------------------------------------------------------------------
+
+const { MAX_DERIVED_SOG_MS } = require('../plugin/lib/gpximport');
+
+/** n points 10 s apart heading east at `speed` m/s along the equator, as raw input. */
+function eastAt(speeds, start = T0) {
+  const DEG_PER_M = 1 / haversineMeters(0, 0, 0, 1);
+  let lon = 0;
+  const pts = [{ t: iso(start), lat: 0, lon }];
+  speeds.forEach((v, i) => {
+    lon += v * 10 * DEG_PER_M;
+    pts.push({ t: iso(start + (i + 1) * 10_000), lat: 0, lon });
+  });
+  return pts;
+}
+
+test(`MAX_DERIVED_SOG_MS is ${MAX_DERIVED_SOG_MS} m/s (~49 kn)`, () => {
+  assert.equal(MAX_DERIVED_SOG_MS, 25);
+});
+
+test('a GPS jump: that point gets no derived sog or cog; its neighbours keep theirs', () => {
+  // 3 m/s, then a 704 m jump in 12 s (~59 m/s), then 3 m/s from the new position.
+  const pts = eastAt([3, 3]);
+  const last = pts.at(-1);
+  pts.push({ t: iso(Date.parse(last.t) + 12_000), lat: 0, lon: last.lon + 704 / haversineMeters(0, 0, 0, 1) });
+  const jumped = pts.at(-1);
+  pts.push({ t: iso(Date.parse(jumped.t) + 10_000), lat: 0, lon: jumped.lon + 30 / haversineMeters(0, 0, 0, 1) });
+  const r = prepareImport(pts, NOW);
+  assert.equal(r.ok, true);
+  const p = r.points;
+  assert.equal('sog' in p[3], false, 'jump point: no sog');
+  assert.equal('cog' in p[3], false, 'jump point: no cog');
+  for (const i of [0, 1, 2, 4]) {
+    assert.ok(Math.abs(p[i].sog - 3) < 1e-6, `point ${i} sog ${p[i].sog}`);
+    assert.ok(Math.abs(p[i].cog - 90) < 1e-6, `point ${i} cog ${p[i].cog}`);
+  }
+});
+
+test('a derived speed just under the limit is kept', () => {
+  const r = prepareImport(eastAt([24.9]), NOW);
+  assert.ok(Math.abs(r.points[1].sog - 24.9) < 1e-6);
+  assert.ok(Math.abs(r.points[1].cog - 90) < 1e-6);
+});
+
+test("the file's own sog over the derived limit is kept; its cog too", () => {
+  const pts = eastAt([60]);           // the segment itself is a jump
+  pts[1].sog = 40;
+  pts[1].cog = 91;
+  const r = prepareImport(pts, NOW);
+  assert.equal(r.points[1].sog, 40);
+  assert.equal(r.points[1].cog, 91);
+  assert.equal('sog' in r.points[0], false, 'the first point shares the jump segment and has no file values');
+  assert.equal('cog' in r.points[0], false);
+});
+
+test('a derived speed over 100 m/s (far past the jump limit) is left out with its course', () => {
   const r = prepareImport([
     { t: iso(T0), lat: 0, lon: 0 },
     { t: iso(T0 + 1000), lat: 0, lon: 1 }    // ~111 km in 1 s
   ], NOW);
   assert.equal('sog' in r.points[1], false);
-  assert.ok(Math.abs(r.points[1].cog - 90) < 1e-9);
+  assert.equal('cog' in r.points[1], false);
 });
 
 test('trip distance is the sum of the segments', () => {
   const r = prepareImport(track(), NOW);
   const expected = haversineMeters(0, 0, 0, ARCMIN) + haversineMeters(0, ARCMIN, ARCMIN, ARCMIN);
   assert.ok(Math.abs(r.distanceM - expected) < 1e-9);
+});
+
+// --- Signal K tracks import ------------------------------------------------------------
+
+const { thinPoints, checkWindow, MAX_WINDOW_MS } = require('../plugin/lib/gpximport');
+
+/** Points at the given ms offsets from T0, each tagged with its index. */
+const timed = (offsets) => offsets.map((ms, i) => ({ i, t: iso(T0 + ms) }));
+const every = (n, stepMs, fromMs = 0) => Array.from({ length: n }, (_, k) => fromMs + k * stepMs);
+
+test('thinPoints: at or under max returns the same array', () => {
+  const pts = timed([0, 1000, 2000]);
+  assert.equal(thinPoints(pts, 3), pts);
+  assert.equal(thinPoints(pts, 10), pts);
+});
+
+test('thinPoints: evenly recorded points thin to max, first and last kept, evenly spaced', () => {
+  assert.deepEqual(thinPoints(timed(every(101, 1000)), 11).map((p) => p.i), [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+  const kept = thinPoints(timed(every(25_003, 1000)), MAX_POINTS).map((p) => p.i);
+  assert.equal(kept.length, MAX_POINTS);
+  assert.equal(kept[0], 0);
+  assert.equal(kept.at(-1), 25_002);
+  const gaps = kept.slice(1).map((v, i) => v - kept[i]);
+  assert.ok(gaps.every((g) => g === 2 || g === 3), 'spacing within one point of 25002/9999');
+  assert.equal(new Set(kept).size, MAX_POINTS, 'no point kept twice');
+});
+
+test('thinPoints: 6 days at 10 s then 1 day at 1 s — kept evenly over time, not by count', () => {
+  const DAY = 86_400_000;
+  const underway = every(6 * 8640, 10_000);                 // 51,840 points
+  const anchored = every(86_400, 1000, 6 * DAY);            // 86,400 points
+  const pts = timed([...underway, ...anchored]);
+  assert.equal(pts.length, 138_240);
+  const kept = thinPoints(pts, MAX_POINTS);
+  assert.ok(kept.length <= MAX_POINTS);
+  assert.ok(kept.length >= MAX_POINTS - 1, `no bucket is empty here, got ${kept.length}`);
+  assert.equal(kept[0], pts[0]);
+  assert.equal(kept.at(-1), pts.at(-1));
+  assert.equal(new Set(kept).size, kept.length, 'no point kept twice');
+
+  const ms = kept.map((p) => Date.parse(p.t) - T0);
+  const inDenseDay = ms.filter((t) => t >= 6 * DAY).length / kept.length;
+  assert.ok(inDenseDay <= 0.2, `dense day holds ${(inDenseDay * 100).toFixed(1)}% of kept points, ~1/7 of the time`);
+  assert.ok(inDenseDay >= 0.1, `dense day holds ${(inDenseDay * 100).toFixed(1)}%`);
+
+  // Under way: one bucket is 7 days / 9999 ≈ 60.5 s and points are 10 s apart.
+  const gapsS = ms.slice(1).map((t, i) => (t - ms[i]) / 1000);
+  const underwayGaps = gapsS.filter((_, i) => ms[i + 1] < 6 * DAY);
+  assert.ok(underwayGaps.every((g) => g >= 50 && g <= 70), `under-way gaps ${Math.min(...underwayGaps)}–${Math.max(...underwayGaps)} s`);
+  const denseGaps = gapsS.filter((_, i) => ms[i] >= 6 * DAY);
+  assert.ok(denseGaps.every((g) => g >= 59 && g <= 62), `anchored gaps ${Math.min(...denseGaps)}–${Math.max(...denseGaps)} s`);
+});
+
+test('thinPoints: a time gap keeps nothing for the gap, so fewer than max can come back', () => {
+  const DAY = 86_400_000;
+  // 1 day at 1 s, 5 days with nothing, 1 day at 1 s.
+  const pts = timed([...every(86_400, 1000), ...every(86_400, 1000, 6 * DAY)]);
+  const kept = thinPoints(pts, MAX_POINTS);
+  assert.ok(kept.length < MAX_POINTS * 0.3, `got ${kept.length}`);
+  assert.equal(kept[0], pts[0]);
+  assert.equal(kept.at(-1), pts.at(-1));
+  const ms = kept.map((p) => Date.parse(p.t) - T0);
+  const gapsS = ms.slice(1).map((t, i) => (t - ms[i]) / 1000);
+  const gapAt = gapsS.findIndex((g) => g > DAY / 1000);
+  assert.ok(gapAt > 0, 'the 5-day gap is there');
+  // Recording resumes part-way through a bucket, so the one step after the
+  // gap can be shorter; everywhere else the spacing is one bucket, ~60 s.
+  assert.ok(gapsS[gapAt + 1] <= 62);
+  const rest = gapsS.filter((_, i) => i !== gapAt && i !== gapAt + 1);
+  assert.ok(rest.every((g) => g >= 59 && g <= 62), `recorded time keeps ~60 s spacing (${Math.min(...rest)}–${Math.max(...rest)} s)`);
+});
+
+test('thinPoints: all at one time keeps just the first and last', () => {
+  const pts = timed(every(20, 0));
+  assert.deepEqual(thinPoints(pts, 5).map((p) => p.i), [0, 19]);
+});
+
+test('checkWindow: valid, reversed, empty, future, too long, unparseable', () => {
+  const now = NOW;
+  const from = iso(now - 3_600_000);
+  assert.deepEqual(checkWindow(from, iso(now), now), { ok: true, fromMs: now - 3_600_000, toMs: now });
+  assert.match(checkWindow(iso(now), from, now).message, /start must be before the end/);
+  assert.match(checkWindow(from, from, now).message, /start must be before the end/);
+  assert.equal(checkWindow(from, iso(now + FUTURE_LIMIT_MS), now).ok, true);
+  assert.match(checkWindow(from, iso(now + FUTURE_LIMIT_MS + 1000), now).message, /in the future/);
+  assert.equal(checkWindow(iso(now - MAX_WINDOW_MS), iso(now), now).ok, true);
+  const long = checkWindow(iso(now - MAX_WINDOW_MS - 1000), iso(now), now);
+  assert.equal(long.error, 'invalid_window');
+  assert.match(long.message, /at most 7 days/);
+  assert.match(checkWindow(undefined, iso(now), now).message, /Pick a start and an end/);
+  assert.match(checkWindow('yesterday', iso(now), now).message, /Pick a start and an end/);
+});
+
+test('Track API points (sog/cog null) get both derived', () => {
+  const r = prepareImport(track().map((p) => ({ ...p, sog: null, cog: null })), NOW);
+  assert.equal(r.ok, true);
+  const east = haversineMeters(0, 0, 0, ARCMIN);
+  assert.equal(r.points[1].sog, east / 600);
+  assert.ok(Math.abs(r.points[1].cog - 90) < 1e-9);
+  assert.ok(Math.abs(r.points[2].cog) < 1e-9);
 });

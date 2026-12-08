@@ -6,6 +6,8 @@
  *   POST /api/trip/start  readwrite  start a trip now
  *   POST /api/trip/stop   readwrite  { save: boolean, visibility? }
  *   POST /api/trip/import readwrite  { points: [{ t, lat, lon, sog?, cog? }], visibility? }
+ *   POST /api/tracks/preview      readonly   { from, to } what the Track API has, nothing stored
+ *   POST /api/trip/import-tracks  readwrite  { from, to, visibility? } import that window as a trip
  *   PUT  /api/auto        readwrite  { auto: boolean }
  *   POST /api/review/save    readwrite  { visibility? } held points -> new trip
  *   POST /api/review/discard readwrite  drop held points
@@ -21,7 +23,8 @@
  * request time via getContext() and answer 503 while the plugin is not running.
  */
 const { VISIBILITIES } = require('./settings');
-const { prepareImport, MAX_POINTS } = require('./gpximport');
+const { prepareImport, thinPoints, checkWindow, MAX_POINTS } = require('./gpximport');
+const { METERS_PER_NM } = require('./distance');
 
 const MAX_BODY_BYTES = 16 * 1024;
 // A GPX import carries up to MAX_POINTS points of roughly 100–200 bytes of JSON each.
@@ -81,9 +84,41 @@ function registerRoutes(router, getContext) {
     // Private unless chosen: an old trip must not be published by accident.
     const visibility = body.visibility || 'private';
     const r = await sync.importTrip({ points, distanceM, firstMs, lastMs, visibility });
-    // queued: waiting behind a trip in progress, another device, or no SeaPeople.
+    if (!r.ok) return importRefused(r, sync, settings);
+    // queued: waiting for another device to finish, or for SeaPeople.
     return [200, { ok: true, phase: r.phase, queued: !!r.queued, tripId: r.tripId, points: r.points, state: snapshot(sync, settings) }];
   }, { body: true, maxBytes: IMPORT_MAX_BODY_BYTES }));
+
+  // Signal K tracks import: a window of the Track API, thinned and checked
+  // like a GPX file. Preview reads only; import stores it as a trip.
+  at('readonly').post('/api/tracks/preview', handler(getContext, async ({ sync }, body) => {
+    const r = await loadTracks(sync, body);
+    if (r.fail) return r.fail;
+    const { prepared, originalPoints } = r;
+    return [200, {
+      available: true,
+      points: prepared.points.length,
+      originalPoints,
+      first: new Date(prepared.firstMs).toISOString(),
+      last: new Date(prepared.lastMs).toISOString(),
+      distanceNm: Math.round(prepared.distanceM / METERS_PER_NM * 10) / 10
+    }];
+  }, { body: true }));
+
+  at('readwrite').post('/api/trip/import-tracks', handler(getContext, async ({ sync, settings }, body) => {
+    if (body.visibility !== undefined && !VISIBILITIES.includes(body.visibility)) {
+      return [400, { error: 'invalid_body', message: `visibility must be one of ${VISIBILITIES.join(', ')}` }];
+    }
+    const r = await loadTracks(sync, body);
+    if (r.fail) return r.fail;
+    const { points, distanceM, firstMs, lastMs } = r.prepared;
+    const result = await sync.importTrip({ points, distanceM, firstMs, lastMs, visibility: body.visibility || 'private' });
+    if (!result.ok) return importRefused(result, sync, settings);
+    return [200, {
+      ok: true, phase: result.phase, queued: !!result.queued, tripId: result.tripId, points: result.points,
+      originalPoints: r.originalPoints, state: snapshot(sync, settings)
+    }];
+  }, { body: true }));
 
   at('readwrite').put('/api/auto', handler(getContext, async ({ sync, settings }, body) => {
     if (typeof body.auto !== 'boolean') {
@@ -124,6 +159,39 @@ function registerRoutes(router, getContext) {
     if (!r.ok) return [400, { error: 'invalid_settings', errors: r.errors }];
     return [200, { ok: true, settings: r.settings, state: snapshot(sync, settings) }];
   }, { body: true }));
+}
+
+const TRACKS_UNAVAILABLE = 'Importing from Signal K tracks needs the Signal K tracks plugin (@signalk/tracks-plugin) installed and enabled.';
+
+/**
+ * Read a user-chosen window from the Track API, thin it to MAX_POINTS and check
+ * it like a GPX import.
+ * @returns {Promise<{ fail: [number, object] } | { prepared: object, originalPoints: number }>}
+ */
+async function loadTracks(sync, body) {
+  const w = checkWindow(body.from, body.to, Date.now());
+  if (!w.ok) return { fail: [400, { error: w.error, message: w.message }] };
+  const r = await sync.readTracks(w.fromMs, w.toMs);
+  if (!r.ok && r.reason === 'read_failed') {
+    return { fail: [502, { error: 'tracks_read_failed', message: 'The Signal K tracks plugin could not be read: it failed or took longer than 20 seconds. Try again, or a shorter window.' }] };
+  }
+  if (!r.ok) return { fail: [409, { error: 'tracks_unavailable', available: false, message: TRACKS_UNAVAILABLE }] };
+  if (r.points.length < 2) {
+    return { fail: [400, { error: 'nothing_recorded', message: 'The tracks plugin has nothing recorded for this boat in that window.' }] };
+  }
+  const prepared = prepareImport(thinPoints(r.points, MAX_POINTS), Date.now());
+  if (!prepared.ok) return { fail: [400, { error: prepared.error, message: prepared.message }] };
+  return { prepared, originalPoints: r.points.length };
+}
+
+const IMPORT_ERRORS = {
+  trip_in_progress: 'A trip is being recorded. Stop it before importing.'
+};
+
+/** A refused sync.importTrip() as a 409 response. */
+function importRefused(r, sync, settings) {
+  const message = IMPORT_ERRORS[r.error] || `The trip could not be imported (${r.error}).`;
+  return [409, { error: r.error, message, phase: r.phase, state: snapshot(sync, settings) }];
 }
 
 function snapshot(sync, settings) {

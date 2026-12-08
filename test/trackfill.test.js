@@ -111,3 +111,49 @@ test('instant() exposes the Temporal.Instant fields providers read', () => {
   assert.equal(i.epochNanoseconds, BigInt(T(1)) * 1000000n);
   assert.equal(JSON.stringify({ i }), `{"i":"${iso(1)}"}`);
 });
+
+// --- Inclusive windows (import) ------------------------------------------------------
+
+test('toPoints: gap fill excludes both ends, an import window includes them', () => {
+  assert.deepEqual(toPoints(response(), T(10), T(30)).map((p) => p.t), [iso(20)]);
+  assert.deepEqual(toPoints(response(), T(10), T(30), true).map((p) => p.t), [iso(10), iso(20), iso(30)]);
+  assert.deepEqual(toPoints(response(), T(11), T(29), true).map((p) => p.t), [iso(20)], 'still a window');
+});
+
+test('fetch: gap fill asks for to as given; an inclusive read asks 1 ms past it', async () => {
+  const queries = [];
+  const api = { getTracks: async (q) => { queries.push(q); return response(); } };
+  const fill = new TrackFill(appWith(async () => api));
+  const gap = await fill.fetch(T(10), T(30));
+  const inc = await fill.fetch(T(10), T(30), { inclusive: true });
+  assert.deepEqual(gap.points.map((p) => p.t), [iso(20)]);
+  assert.deepEqual(inc.points.map((p) => p.t), [iso(10), iso(20), iso(30)]);
+  assert.equal(queries[0].from.epochMilliseconds, T(10));
+  assert.equal(queries[0].to.epochMilliseconds, T(30));
+  assert.equal(queries[1].from.epochMilliseconds, T(10));
+  assert.equal(queries[1].to.epochMilliseconds, T(30) + 1, 'tracks-plugin reads [from, to)');
+});
+
+// --- available() ------------------------------------------------------------------------
+
+test('available(): a provider that resolves; no positions are read', async () => {
+  let reads = 0;
+  const api = { getTracks: async () => { reads++; return response(); } };
+  assert.equal(await new TrackFill(appWith(async () => api)).available(), true);
+  assert.equal(reads, 0);
+});
+
+test('available(): no Track API on the server', async () => {
+  assert.equal(await new TrackFill({ debug: () => {} }).available(), false);
+});
+
+test('available(): no provider installed (getTrackApi rejects)', async () => {
+  assert.equal(await new TrackFill(appWith(() => Promise.reject(new Error('none')))).available(), false);
+});
+
+test('available(): a lookup that never answers times out (20 s) as false', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const result = new TrackFill(appWith(() => new Promise(() => {}))).available();
+  t.mock.timers.tick(20_000);
+  assert.equal(await result, false);
+});

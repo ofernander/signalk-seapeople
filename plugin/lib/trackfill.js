@@ -13,6 +13,11 @@
  *   the same way. Extra paths come back in properties.values[path] only when
  *   listed in properties.appliedProperties (tracks-plugin 3.9.1 does not).
  *
+ * Windows: gap fill reads strictly between two known times (both ends
+ * excluded). A user-chosen import window includes both ends. tracks-plugin
+ * reads [from, to) when `to` is given (src/trackProvider.ts toTimeWindow), so
+ * an inclusive read asks for one millisecond past `to`.
+ *
  * `from`/`to` are typed Temporal.Instant. Node 24 has no global Temporal and
  * the plugin has no dependencies, so a minimal Instant-shaped object is passed:
  * tracks-plugin reads only `.epochMilliseconds` (src/trackProvider.ts).
@@ -40,11 +45,27 @@ class TrackFill {
   }
 
   /**
-   * Own-vessel positions with fromMs < t < toMs, oldest first, in queue shape
-   * { t, lat, lon, sog, cog }.
+   * Whether a Track API provider is there: the server has getTrackApi and it
+   * resolves within TIMEOUT_MS. Reads no positions.
+   * @returns {Promise<boolean>}
+   */
+  async available() {
+    if (typeof this.app.getTrackApi !== 'function') return false;
+    try {
+      await withTimeout(this.app.getTrackApi(), 'Track API lookup');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Own-vessel positions with fromMs < t < toMs (inclusive: fromMs <= t <=
+   * toMs), oldest first, in queue shape { t, lat, lon, sog, cog }.
+   * @param {{ inclusive?: boolean }} [opts]
    * @returns {Promise<{ ok: true, points: object[] } | { ok: false, reason: string }>}
    */
-  async fetch(fromMs, toMs) {
+  async fetch(fromMs, toMs, { inclusive = false } = {}) {
     if (!(toMs > fromMs)) return { ok: true, points: [] };
     if (typeof this.app.getTrackApi !== 'function') return { ok: false, reason: 'no_track_api' };
 
@@ -59,7 +80,7 @@ class TrackFill {
     try {
       response = await withTimeout(api.getTracks({
         from: instant(fromMs),
-        to: instant(toMs),
+        to: instant(inclusive ? toMs + 1 : toMs),
         times: true,
         properties: [SOG_PATH, COG_PATH]
       }), 'Track API read');
@@ -67,12 +88,12 @@ class TrackFill {
       this.app.debug(`[TrackFill] getTracks failed: ${error.message}`);
       return { ok: false, reason: 'read_failed' };
     }
-    return { ok: true, points: toPoints(response, fromMs, toMs) };
+    return { ok: true, points: toPoints(response, fromMs, toMs, inclusive) };
   }
 }
 
-/** Flatten a TracksResponse into queue points inside (fromMs, toMs), oldest first. */
-function toPoints(response, fromMs, toMs) {
+/** Flatten a TracksResponse into queue points inside (fromMs, toMs), or [fromMs, toMs] when inclusive, oldest first. */
+function toPoints(response, fromMs, toMs, inclusive = false) {
   const features = Array.isArray(response && response.features) ? response.features : [];
   const points = [];
   for (const feature of features) {
@@ -91,7 +112,8 @@ function toPoints(response, fromMs, toMs) {
       if (!Array.isArray(segment)) return;
       segment.forEach((coord, j) => {
         const ms = Date.parse(times[i] && times[i][j]);
-        if (!Number.isFinite(ms) || ms <= fromMs || ms >= toMs) return;
+        const outside = inclusive ? ms < fromMs || ms > toMs : ms <= fromMs || ms >= toMs;
+        if (!Number.isFinite(ms) || outside) return;
         const [lon, lat] = coord || [];
         if (!validLatLon(lat, lon)) return;
         points.push({

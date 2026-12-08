@@ -775,11 +775,15 @@ test('status updates are only pushed when the text changes', async () => {
 
 // --- Track API gap fill ------------------------------------------------------------------
 
-/** Fake TrackFill: records windows asked for, answers with points every 30s inside. */
+/**
+ * Fake TrackFill: records windows asked for, answers with points every 30s
+ * inside. available() answers as a provider in the same state would.
+ */
 function fakeFill({ ok: good = true, reason = 'no_track_provider' } = {}) {
   const calls = [];
   return {
     calls,
+    async available() { return good || reason === 'read_failed'; },
     async fetch(from, to) {
       calls.push({ from, to });
       if (!good) return { ok: false, reason };
@@ -952,10 +956,10 @@ test('GPS feed stops mid-trip: trip stays open, nothing recorded, resumes on a f
 
 const { prepareImport } = require('../plugin/lib/gpximport');
 
-/** A checked import of n points one minute apart, heading east, sailed in June. */
+/** A checked import of n points one minute apart, heading east at ~3 m/s, sailed in June. */
 function imported(n = 3) {
   const t0 = Date.parse('2026-06-01T10:00:00.000Z');
-  const raw = Array.from({ length: n }, (_, i) => ({ t: new Date(t0 + i * MIN).toISOString(), lat: 0, lon: i / 60 }));
+  const raw = Array.from({ length: n }, (_, i) => ({ t: new Date(t0 + i * MIN).toISOString(), lat: 0, lon: i / 600 }));
   const r = prepareImport(raw, Date.parse('2026-12-07T12:00:00.000Z'));
   assert.ok(r.ok);
   return r;
@@ -1010,26 +1014,40 @@ test('an import is stored with its fields before anything is sent', async () => 
   assert.equal(sync.getState().trip, null, 'an import is never the open trip');
 });
 
-test('an import made during a trip waits until that trip has been saved', async () => {
-  const { sync, client, storage, advance } = makeSync();
+test('an import is refused while a trip is being recorded, stores nothing, and works once it has ended', async () => {
+  const { sync, client, storage, advance } = makeSync({ script: { uploadPositions: [OFFLINE] } });
   await sync.tick();
   await sync.startTrip();
   await advance(MIN);
+  const open = storage.getOpenTrip();
+  const pendingBefore = storage.countPending();
   const imp = imported(3);
   const r = await sync.importTrip({ ...imp, visibility: 'everyone' });
-  assert.equal(r.queued, true);
-  assert.equal(r.phase, 'in_trip');
-  assert.equal(client.called('stop').length, 0);
-  const importTimes = new Set(imp.points.map((p) => p.t));
-  assert.ok(uploads(client).flat().every((t) => !importTimes.has(t)), 'nothing of the import sent during the live trip');
-  assert.equal(storage.countPending(r.tripId), 3);
+  assert.deepEqual(r, { ok: false, phase: 'in_trip', error: 'trip_in_progress' });
+  assert.equal(storage.getOldestTrip().id, open.id, 'no trip added');
+  assert.equal(storage.countWaitingTrips(), 0);
+  assert.equal(storage.countPending(), pendingBefore, 'no points added');
+  assert.equal(storage.countPending(open.id + 1), 0);
 
+  client.online();
   await sync.stopTrip({ save: true, visibility: 'private' });   // live trip saved
-  await advance(5_000);                                          // then the import
+  const after = await sync.importTrip({ ...imp, visibility: 'everyone' });
+  assert.equal(after.ok, true);
+  assert.equal(after.queued, false);
   assert.deepEqual(client.called('stop').map((c) => c.arg.visibility), ['private', 'everyone']);
   assert.deepEqual(uploads(client).at(-1), imp.points.map((p) => p.t));
-  assert.equal(storage.getTrip(r.tripId), null);
   assert.equal(sync.getState().lastTrip.outcome, 'saved');
+});
+
+test('a trip started just before an import is caught inside the lock', async () => {
+  const { sync, storage } = makeSync({ read: null });
+  await sync.tick();
+  const start = sync.startTrip();                                 // queued first in exclusive()
+  const r = await sync.importTrip({ ...imported(3), visibility: 'private' });
+  await start;
+  assert.equal(r.ok, false);
+  assert.equal(r.error, 'trip_in_progress');
+  assert.equal(storage.countWaitingTrips(), 0);
 });
 
 test('an import while another device tracks waits, then is saved once it is free', async () => {
@@ -1087,4 +1105,285 @@ test('with offline storage off, an import whose upload fails is kept', async () 
   assert.equal(sync.getState().seapeople.online, false);
   assert.equal(storage.countPending(r.tripId), 3);
   assert.equal(r.queued, true);
+});
+
+// --- Signal K tracks import ------------------------------------------------------------
+
+const TrackFill = require('../plugin/lib/trackfill');
+const { thinPoints, MAX_POINTS } = require('../plugin/lib/gpximport');
+
+/** Real TrackFill over a fake Track API holding n own-vessel points, one a minute from t0, heading east. */
+function fakeTracks(t0, n) {
+  const coords = Array.from({ length: n }, (_, i) => [i / 600, 0]);
+  const times = Array.from({ length: n }, (_, i) => new Date(t0 + i * MIN).toISOString());
+  const response = { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'MultiLineString', coordinates: [coords] }, properties: { isSelf: true, coordTimes: [times] } }] };
+  return new TrackFill({ debug: () => {}, getTrackApi: async () => ({ getTracks: async () => response }) });
+}
+
+test('a tracks window becomes a stopped import trip that is uploaded and saved', async () => {
+  const t0 = Date.parse('2026-06-01T10:00:00.000Z');
+  const { sync, client, storage } = makeSync({ read: null, trackfill: fakeTracks(t0, 31) });
+  await sync.tick();
+  const read = await sync.readTracks(t0, t0 + 30 * MIN);
+  assert.equal(read.ok, true);
+  assert.equal(read.points.length, 31, 'both ends included');
+  assert.ok(read.points.every((p) => p.sog === null && p.cog === null));
+
+  const prepared = prepareImport(thinPoints(read.points, MAX_POINTS), Date.parse('2026-12-07T12:00:00.000Z'));
+  const r = await sync.importTrip({ ...prepared, visibility: 'private' });
+  assert.equal(r.ok, true);
+  assert.equal(r.queued, false);
+  assert.equal(r.points, 31);
+  const order = client.calls.filter((c) => ['start', 'uploadPositions', 'stop'].includes(c.method)).map((c) => c.method);
+  assert.deepEqual(order, ['start', 'uploadPositions', 'stop']);
+  const sent = client.called('uploadPositions')[0].arg;
+  assert.equal(sent[0].t, new Date(t0).toISOString());
+  assert.equal(sent.at(-1).t, new Date(t0 + 30 * MIN).toISOString());
+  assert.ok(sent.every((p) => p.sog > 0 && Math.abs(p.cog - 90) < 1e-6), 'derived sog/cog sent');
+  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'private' });
+  assert.equal(storage.getTrip(r.tripId), null);
+  assert.equal(sync.getState().lastTrip.outcome, 'saved');
+});
+
+test('a tracks import made offline is kept as a stopped import trip', async () => {
+  const t0 = Date.parse('2026-06-01T10:00:00.000Z');
+  const { sync, storage } = makeSync({ read: null, trackfill: fakeTracks(t0, 5), script: { status: [OFFLINE] } });
+  await sync.tick();
+  const read = await sync.readTracks(t0, t0 + 4 * MIN);
+  const prepared = prepareImport(read.points, Date.parse('2026-12-07T12:00:00.000Z'));
+  const r = await sync.importTrip({ ...prepared, visibility: 'private' });
+  const trip = storage.getTrip(r.tripId);
+  assert.equal(trip.source, 'import');
+  assert.equal(trip.endedAt, t0 + 4 * MIN);
+  assert.equal(storage.countPending(r.tripId), 5);
+});
+
+test('readTracks with no Track API configured says so', async () => {
+  const { sync } = makeSync({ read: null });
+  assert.deepEqual(await sync.readTracks(0, 1000), { ok: false, reason: 'no_track_api' });
+});
+
+test('readTracks does not wait behind network work in exclusive()', async () => {
+  const t0 = Date.parse('2026-06-01T10:00:00.000Z');
+  const { sync } = makeSync({ read: null, trackfill: fakeTracks(t0, 3) });
+  let release;
+  const held = sync.exclusive(() => new Promise((resolve) => { release = resolve; }));
+  const read = await sync.readTracks(t0, t0 + 2 * MIN);   // resolves while the lock is held
+  assert.equal(read.points.length, 3);
+  release();
+  await held;
+});
+
+// --- Track API availability (tracksAvailable) -------------------------------------------
+
+/** A TrackFill stand-in whose available() answers are controlled by the test. */
+function probeFill() {
+  const pending = [];
+  return {
+    probes: 0,
+    pending,
+    available() {
+      this.probes++;
+      return new Promise((resolve) => pending.push(resolve));
+    },
+    async fetch() { return { ok: true, points: [] }; },
+    /** Answer the oldest open probe. */
+    answer(value) { pending.shift()(value); }
+  };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('the Track API is probed on the first tick and the answer is in the state', async () => {
+  const fill = probeFill();
+  const { sync } = makeSync({ read: null, trackfill: fill });
+  assert.equal(sync.getState().tracksAvailable, null, 'unknown before the first probe');
+  await sync.tick();
+  assert.equal(fill.probes, 1);
+  fill.answer(true);
+  await settle();
+  assert.equal(sync.getState().tracksAvailable, true);
+});
+
+test('start() probes straight away', async () => {
+  const fill = probeFill();
+  const { sync } = makeSync({ read: null, trackfill: fill });
+  sync.start();
+  assert.equal(fill.probes, 1);
+  sync.stop();
+});
+
+test('re-probed every 10 minutes, never two at once', async () => {
+  const fill = probeFill();
+  const { sync, advance } = makeSync({ read: null, trackfill: fill });
+  await sync.tick();
+  await advance(11 * MIN);                       // first probe still open: no second
+  assert.equal(fill.probes, 1);
+  fill.answer(true);
+  await settle();
+  await advance(5_000);                          // due, and nothing in flight
+  assert.equal(fill.probes, 2);
+  fill.answer(false);
+  await settle();
+  assert.equal(sync.getState().tracksAvailable, false, 'provider removed: shows as gone');
+  await advance(9 * MIN);
+  assert.equal(fill.probes, 2, 'not due yet');
+  await advance(MIN + 5_000);
+  assert.equal(fill.probes, 3);
+});
+
+test('a probe that never answers does not hold up the tick', async () => {
+  const fill = probeFill();
+  const { sync, storage, advance } = makeSync({ trackfill: fill });
+  await sync.tick();
+  await sync.startTrip();
+  await advance(MIN);
+  await advance(MIN);
+  assert.equal(fill.probes, 1);
+  assert.equal(fill.pending.length, 1, 'the probe is still open');
+  assert.ok(storage.getOpenTrip().pointsSent >= 2, 'recording and uploading carried on');
+});
+
+test('Track API reads update tracksAvailable; a failed read leaves it as it was', async () => {
+  const results = [];
+  const fill = { available: async () => true, async fetch() { return results.shift(); } };
+  const { sync } = makeSync({ read: null, trackfill: fill });
+  const read = (r) => { results.push(r); return sync.readTracks(0, 1000); };
+  await read({ ok: true, points: [] });
+  assert.equal(sync.tracksAvailable, true);
+  await read({ ok: false, reason: 'read_failed' });
+  assert.equal(sync.tracksAvailable, true, 'transient: unchanged');
+  await read({ ok: false, reason: 'no_track_provider' });
+  assert.equal(sync.tracksAvailable, false);
+  await read({ ok: false, reason: 'read_failed' });
+  assert.equal(sync.tracksAvailable, false, 'transient: unchanged');
+  await read({ ok: false, reason: 'no_track_api' });
+  assert.equal(sync.tracksAvailable, false);
+  await read({ ok: true, points: [] });
+  assert.equal(sync.tracksAvailable, true);
+});
+
+test('a gap fill whose read fails does not mark the tracks plugin missing', async () => {
+  const trackfill = fakeFill({ ok: false, reason: 'read_failed' });
+  const { sync, advance } = makeSync({ settings: { auto: true }, trackfill });
+  await sync.tick();
+  await settle();
+  assert.equal(sync.getState().tracksAvailable, true, 'probe: provider is there');
+  await advance(2 * MIN);                        // Auto start -> fill -> read_failed
+  assert.equal(trackfill.calls.length, 1);
+  assert.equal(sync.getState().tracksAvailable, true);
+});
+
+test('with no TrackFill at all, nothing is probed and it stays unknown', async () => {
+  const { sync } = makeSync({ read: null });
+  await sync.tick();
+  assert.equal(sync.getState().tracksAvailable, null);
+});
+
+// --- Upload progress (state.uploading) --------------------------------------------------
+
+const RATE_LIMITED = err(429, 'rate_limited');
+
+test('uploading is null while idle and while a live trip is open', async () => {
+  const { sync } = makeSync();
+  await sync.tick();
+  assert.equal(sync.getState().uploading, null);
+  await sync.startTrip();
+  await sync.tick();
+  assert.equal(sync.getState().uploading, null, 'a live trip has no total');
+});
+
+test('uploading follows sent/total across batches, shows the rate-limit wait, then clears once saved', async () => {
+  const { sync, client, advance } = makeSync({
+    read: null,
+    options: { batchLimit: 500 },
+    script: { uploadPositions: [ok({ accepted: 500 }), ok({ accepted: 500 }), RATE_LIMITED, ok({ accepted: 200 })] }
+  });
+  await sync.tick();
+  const r = await sync.importTrip({ ...imported(1200), visibility: 'private' });
+  assert.equal(r.queued, true);
+  const u = sync.getState().uploading;
+  assert.equal(u.tripId, r.tripId);
+  assert.equal(u.source, 'import');
+  assert.equal(u.sent, 1000);
+  assert.equal(u.total, 1200);
+  assert.ok(u.waitingS > 0, `waitingS ${u.waitingS}`);
+  assert.equal(u.waitingS, sync.getState().upload.retryInS, 'same back-off as upload.retryInS');
+  assert.equal(u.rateLimited, true);
+  assert.equal(u.savingNext, false);
+
+  await advance(61_000);                                  // back-off over: last batch, then save
+  assert.equal(client.called('stop').length, 1);
+  assert.equal(sync.getState().uploading, null);
+  assert.equal(sync.getState().lastTrip.outcome, 'saved');
+  assert.equal(sync.getState().lastTrip.pointsSent, 1200);
+});
+
+test('uploading before anything was sent, offline: 0 of total, waiting, not a rate limit', async () => {
+  const { sync, client } = makeSync({ read: null });
+  await sync.tick();
+  client.setAll(OFFLINE);
+  await sync.importTrip({ ...imported(30), visibility: 'private' });
+  const u = sync.getState().uploading;
+  assert.equal(u.sent, 0);
+  assert.equal(u.total, 30);
+  assert.ok(u.waitingS > 0);
+  assert.equal(u.rateLimited, false);
+});
+
+test('uploading survives a restart: sent comes from the stored trip', async () => {
+  const first = makeSync({ read: null, options: { batchLimit: 500 }, script: { uploadPositions: [ok({ accepted: 500 }), RATE_LIMITED] } });
+  await first.sync.tick();
+  await first.sync.importTrip({ ...imported(800), visibility: 'private' });
+  first.sync.stop();
+  const second = makeSync({ read: null, storage: first.storage, script: { status: [OFFLINE] } });
+  const u = second.sync.getState().uploading;
+  assert.equal(u.sent, 500);
+  assert.equal(u.total, 800);
+});
+
+test('uploading says savingNext once every point is sent but the save has not gone through', async () => {
+  const { sync } = makeSync({ read: null, script: { stop: [OFFLINE] } });
+  await sync.tick();
+  await sync.importTrip({ ...imported(5), visibility: 'private' });
+  const u = sync.getState().uploading;
+  assert.equal(u.sent, 5);
+  assert.equal(u.total, 5);
+  assert.equal(u.savingNext, true);
+});
+
+test('uploading is null while another device holds the session', async () => {
+  const { sync } = makeSync({ read: null, script: { status: [OTHER] } });
+  await sync.tick();
+  await sync.importTrip({ ...imported(5), visibility: 'private' });
+  assert.equal(sync.phase, 'other_device');
+  assert.equal(sync.getState().waiting.trips, 1);
+  assert.equal(sync.getState().uploading, null);
+});
+
+test('uploading shows the stopped trip in front of a live one; trips behind it stay in waiting.trips', async () => {
+  const { sync, client } = makeSync({ script: { status: [OFFLINE] } });
+  await sync.tick();
+  await sync.startTrip();
+  await sync.tick();
+  await sync.stopTrip({ save: true, visibility: 'private' });    // trip A: stopped offline
+  await sync.importTrip({ ...imported(4), visibility: 'private' }); // trip B behind it
+  await sync.startTrip();                                          // live trip C
+  const st = sync.getState();
+  assert.equal(st.uploading.sent, 0);
+  assert.equal(st.uploading.total, 1, 'trip A: the point recorded by the one tick');
+  assert.equal(st.uploading.tripId, sync.storage.getOldestTrip().id);
+  assert.equal(st.waiting.trips, 2, 'A and B; the webapp shows "1 more trip waiting"');
+  assert.equal(client.called('stop').length, 0);
+});
+
+test('rateLimited clears on the next answer that is not a rate limit', async () => {
+  const { sync } = makeSync({ read: null });
+  sync.noteResult(RATE_LIMITED);
+  assert.equal(sync.rateLimited, true);
+  sync.noteResult(ok({}));
+  assert.equal(sync.rateLimited, false);
+  sync.noteResult(RATE_LIMITED);
+  sync.noteResult(OFFLINE);
+  assert.equal(sync.rateLimited, false);
 });

@@ -108,7 +108,9 @@ class Sync {
     this.lastTrip = null;    // { outcome, visibility, endedAt, pointsSent, distanceNm }
     this.pendingFill = null; // { tripId, from, to } ms window to read from the Track API
     this.review = typeof this.storage.getReview === 'function' ? this.storage.getReview() : null;
-    this.tracksAvailable = null; // null until a fill is tried
+    this.tracksAvailable = null; // Track API provider there? null until probed (probeTracks)
+    this.tracksProbedAt = null;
+    this.tracksProbe = null;     // the probe in flight, if any
     this.notice = null;      // { code, message } for the webapp, e.g. trip too short to save
     this.autoArmed = true;
     this.stopInFlight = null; // { tripId, wasArmed } while a manual Stop is being processed
@@ -135,6 +137,7 @@ class Sync {
     this.online = null;      // null until the first request answers
     this.authError = null;
     this.lastError = null;   // last non-auth failure, for the webapp
+    this.rateLimited = false; // the last answer was rate_limited (429, or the client's own wait)
     this.nextNetAt = 0;      // network work waits until this (pacing / back-off)
     this.lastSentAt = null;
   }
@@ -246,13 +249,22 @@ class Sync {
   /**
    * Store an imported track (gpximport.prepareImport output) as a stopped
    * trip to save, dated by its own points. It is uploaded and saved in turn
-   * like any other: trips go oldest first, so with a trip in progress it waits
-   * until that trip has ended and been saved (`queued: true`).
+   * like any other (`queued: true` while it waits for SeaPeople or another
+   * device).
+   *
+   * Refused while a trip is being recorded (`trip_in_progress`, nothing
+   * stored): uploading an import moves the SeaPeople map pin and speed to its
+   * old positions, which would mix with the live trip. Checked inside the lock,
+   * so a trip started after the webapp last rendered is still caught. A trip
+   * started while an import uploads is not blocked: it records on board and
+   * goes live once the import is saved.
    * @param {{ points: Array, distanceM: number, firstMs: number, lastMs: number, visibility?: string }} opts
-   * @returns {Promise<{ ok: boolean, phase: string, queued: boolean, tripId: number, points: number }>}
+   * @returns {Promise<{ ok: true, phase: string, queued: boolean, tripId: number, points: number }
+   *                  | { ok: false, phase: string, error: 'trip_in_progress' }>}
    */
   importTrip({ points, distanceM, firstMs, lastMs, visibility }) {
     return this.exclusive(async () => {
+      if (this.storage.getOpenTrip()) return { ok: false, phase: this.phase, error: 'trip_in_progress' };
       const id = this.storage.tx(() => {
         const tripId = this.storage.createTrip({ since: firstMs, source: 'import' });
         for (const p of points) this.storage.addPoint(p, tripId);
@@ -269,6 +281,49 @@ class Sync {
     });
   }
 
+  /**
+   * Own-vessel positions the Track API has for a user-chosen window, both ends
+   * included, for import. Not run through exclusive(): it only reads, TrackFill
+   * keeps no state, and a read can take up to 20 s, which would hold up the
+   * 5 s tick and the recording in it. Storing the import goes through
+   * importTrip(), which is exclusive.
+   * @returns {Promise<{ ok: true, points: object[] } | { ok: false, reason: string }>}
+   */
+  async readTracks(fromMs, toMs) {
+    const r = this.trackfill
+      ? await this.trackfill.fetch(fromMs, toMs, { inclusive: true })
+      : { ok: false, reason: 'no_track_api' };
+    this.noteTracks(r);
+    return r;
+  }
+
+  /**
+   * Keep tracksAvailable current: probe for a Track API provider on the first
+   * tick (start() ticks at once) and every STATUS_REFRESH_MS after. Started
+   * from tick() but outside exclusive() and not awaited, since the lookup can
+   * take up to 20 s and must not hold up recording. One probe at a time.
+   * @returns {Promise|null} the probe started now, for tests
+   */
+  probeTracks(now) {
+    if (!this.trackfill || this.tracksProbe) return null;
+    if (this.tracksProbedAt !== null && now - this.tracksProbedAt < STATUS_REFRESH_MS) return null;
+    this.tracksProbedAt = now;
+    this.tracksProbe = this.trackfill.available()
+      .then((available) => { if (!this.stopped) this.tracksAvailable = available; })
+      .catch((error) => this.app.debug(`[Sync] Track API probe failed: ${error.message}`))
+      .finally(() => { this.tracksProbe = null; });
+    return this.tracksProbe;
+  }
+
+  /**
+   * Fold a Track API read into tracksAvailable. No API or no provider means
+   * none; a failed read is taken as passing and changes nothing.
+   */
+  noteTracks(r) {
+    if (r.ok) this.tracksAvailable = true;
+    else if (r.reason === 'no_track_api' || r.reason === 'no_track_provider') this.tracksAvailable = false;
+  }
+
   /** Drop held points and close the review. */
   discardHeld() {
     return this.exclusive(async () => {
@@ -283,6 +338,7 @@ class Sync {
 
   tick() {
     if (this.tickQueued || this.stopped) return Promise.resolve();
+    this.probeTracks(this.now());
     this.tickQueued = true;
     return this.exclusive(() => this.step())
       .catch((error) => this.app.error(`[Sync] tick error: ${error.message}`))
@@ -618,7 +674,7 @@ class Sync {
     if (!this.trackfill) return;
     const r = await this.trackfill.fetch(from, to);
     if (this.stopped) return;
-    this.tracksAvailable = r.ok;
+    this.noteTracks(r);
     if (!r.ok) {
       this.app.debug(`[Sync] no gap fill (${r.reason})`);
       return;
@@ -769,6 +825,7 @@ class Sync {
    * Network and 5xx mean offline; any HTTP answer below 500 means reachable.
    */
   noteResult(r) {
+    this.rateLimited = r.error === 'rate_limited';
     if (r.ok) {
       this.online = true;
       this.authError = null;
@@ -804,6 +861,7 @@ class Sync {
     const s = this.settings.get();
     const r = this.lastReading;
     const open = this.storage.getOpenTrip();
+    const retryInS = this.nextNetAt > now ? Math.ceil((this.nextNetAt - now) / 1000) : 0;
     return {
       phase: this.phase,
       auto: s.auto,
@@ -818,6 +876,7 @@ class Sync {
         onSeaPeople: open.sync === 'active'
       },
       waiting: { trips: this.storage.countWaitingTrips() },
+      uploading: this.uploadProgress(retryInS),
       tracksAvailable: this.tracksAvailable,
       lastTrip: this.lastTrip,
       notice: this.notice,
@@ -840,9 +899,37 @@ class Sync {
       upload: {
         pending: this.storage.countPending(),
         lastSentAt: this.lastSentAt ? this.lastSentAt.toISOString() : null,
-        retryInS: this.nextNetAt > now ? Math.ceil((this.nextNetAt - now) / 1000) : 0
+        retryInS
       },
       totals: this.storage.getTotals()
+    };
+  }
+
+  /**
+   * Progress of the stopped trip being uploaded, for the webapp's progress
+   * bar: the oldest trip, once it has ended (syncStep works oldest first).
+   * null while the oldest trip is still being recorded (a live trip grows, so
+   * it has no total), while another device holds the session (nothing is
+   * being sent), or with no trip waiting. Trips behind it: waiting.trips - 1.
+   *   sent        points SeaPeople accepted (persisted, survives restarts)
+   *   total       sent + still queued
+   *   waitingS    seconds until the next attempt (back-off), 0 while sending
+   *   rateLimited that wait is SeaPeople's rate limit: expected pacing
+   *   savingNext  everything is sent; saving (or discarding) is next
+   */
+  uploadProgress(waitingS) {
+    if (this.otherDevice) return null;
+    const trip = this.storage.getOldestTrip();
+    if (!trip || !trip.endedAt) return null;
+    const pending = this.storage.countPending(trip.id);
+    return {
+      tripId: trip.id,
+      source: trip.source,
+      sent: trip.pointsSent,
+      total: trip.pointsSent + pending,
+      waitingS,
+      rateLimited: waitingS > 0 && this.rateLimited,
+      savingNext: pending === 0
     };
   }
 

@@ -105,11 +105,39 @@
 
     <details class="card settings import">
       <summary><h2>Import a trip</h2></summary>
-      <p class="detail">Add a trip from a GPX track file to your SeaPeople logbook. It is dated by the times in the file.</p>
-      <div class="field">
-        <label for="import-file">GPX file</label>
-        <input id="import-file" type="file" accept=".gpx,application/gpx+xml">
-        <div id="import-summary" class="hint" hidden></div>
+      <p id="import-blocked" class="detail import-blocked" hidden>Importing is unavailable while a trip is being recorded.</p>
+      <p class="detail">Add a trip to your SeaPeople logbook from a GPX track file<span id="import-tracks-intro" hidden> or from what the Signal K tracks plugin recorded</span>. It is dated by the times of its positions.</p>
+      <!-- Shown only while the plugin reports a Track API provider (app.js renderImportSource). -->
+      <div id="import-source-row" hidden>
+        <div class="field">
+          <label for="import-source">From</label>
+          <select id="import-source">
+            <option value="gpx">GPX file</option>
+            <option value="tracks">Signal K tracks</option>
+          </select>
+        </div>
+      </div>
+      <div id="import-gpx">
+        <div class="field">
+          <label for="import-file">GPX file</label>
+          <input id="import-file" type="file" accept=".gpx,application/gpx+xml">
+          <div id="import-summary" class="hint" hidden></div>
+        </div>
+      </div>
+      <div id="import-tracks" hidden>
+        <div class="field">
+          <label for="import-from">Start</label>
+          <input id="import-from" type="datetime-local">
+        </div>
+        <div class="field">
+          <label for="import-to">End</label>
+          <input id="import-to" type="datetime-local">
+          <div class="hint">Speed and course are worked out from the track; the tracks plugin doesn't record them. Importing a time that overlaps a trip already sent to SeaPeople creates a second, duplicate trip.</div>
+        </div>
+        <div class="form-actions">
+          <button id="import-preview" class="btn" type="button">Preview</button>
+        </div>
+        <p id="import-tracks-summary" class="detail" hidden></p>
       </div>
       <div class="field">
         <label for="import-visibility">Visibility</label>
@@ -120,6 +148,10 @@
         </select>
       </div>
       <p id="import-result" class="detail" hidden></p>
+      <div id="upload-progress" class="upload-progress" hidden>
+        <progress id="upload-bar" max="100" value="0" aria-labelledby="upload-text"></progress>
+        <p id="upload-text" class="detail"></p>
+      </div>
       <div class="form-actions">
         <button id="import-btn" class="btn primary" type="button" disabled>Import</button>
       </div>

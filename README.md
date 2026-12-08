@@ -57,10 +57,21 @@ You can use both: Start and Stop always work, even with Auto on. After you stop 
 If a trip is ended in the SeaPeople app, or another device takes over tracking, before all positions were sent, the plugin keeps them and shows a **Needs review** card. Choose **Save** to send them as a trip, or **Discard**.
 
 ### Import a trip
-Under **Import a trip**, pick a GPX track file, choose who can see it (**Private** unless you change it) and press **Import**. The trip is saved to your SeaPeople logbook on the day it was sailed.
-- GPX only. All track segments in the file become one trip; waypoints and routes are ignored. Every track point needs a time, and a file can have up to 10,000 points.
+Under **Import a trip**, choose where the trip comes from, choose who can see it (**Private** unless you change it) and press **Import**. The trip is saved to your SeaPeople logbook on the day it was sailed.
+
+**GPX file**: pick a GPX track file.
+- All track segments in the file become one trip; waypoints and routes are ignored. Every track point needs a time, and a file can have up to 10,000 points.
 - Speed and course are taken from the file when it has them, otherwise worked out from the track.
-- If a trip is in progress, the import waits and is uploaded once that trip has ended and been saved. With no internet it waits on board like any other trip.
+
+**Signal K tracks**: pick a start and end time and press **Preview** to see what was recorded, then **Import**.
+- Needs the Signal K tracks plugin (`@signalk/tracks-plugin`); this option only appears while it is installed and enabled. Only your own boat's recording is used, not tracks imported into it.
+- A window can be up to 7 days; import a longer passage in parts. More than 10,000 positions are thinned to at most 10,000, spread evenly over time and keeping the first and last, so a night at anchor recorded every second doesn't crowd out the passage.
+- Speed and course are worked out from the track, since the tracks plugin doesn't record them.
+- Importing a time that overlaps a trip already sent to SeaPeople creates a second, duplicate trip.
+
+For both:
+- Where speed is worked out from the track and a position jumps implausibly (faster than about 49 knots), that point is sent without speed and course.
+- Import is unavailable while a trip is being recorded. With no internet an import waits on board like any other trip.
 - An import is kept until it has been uploaded, even with **Store positions while offline** turned off.
 - To be verified: importing moves your SeaPeople map pin to the imported trip's positions, since every upload refreshes the pin.
 

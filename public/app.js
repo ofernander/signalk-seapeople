@@ -169,6 +169,7 @@
     setStat('tile-sog', null);
     setStat('tile-distance', null);
     setDurationStat('tile-duration', null);
+    $('upload-progress').hidden = true;
   }
 
   function render() {
@@ -190,6 +191,8 @@
     else showMessage(null);
 
     renderReview(s);
+    renderImportSource(s);
+    renderImportBlocked(s);
 
     // Controls
     // Trips start and stop on board; no internet needed.
@@ -224,11 +227,15 @@
     setText('trip-stored', t && sp.pointCount !== null ? `${sp.pointCount}${sp.pointCount < 2 ? ' (need 2 to save)' : ''}` : null);
 
     // SeaPeople / upload
-    setText('sp-online', sp.online === null ? 'Not checked yet' : sp.online ? 'Online' : `Offline${sp.lastError ? ` (${sp.lastError})` : ''}`);
+    // A rate limit during an upload is expected pacing: it shows as waiting
+    // in the progress line, not as an error here.
+    const spError = s.uploading && s.uploading.rateLimited ? null : sp.lastError;
+    setText('sp-online', sp.online === null ? 'Not checked yet' : sp.online ? 'Online' : `Offline${spError ? ` (${spError})` : ''}`);
     setText('sp-visibility', sp.visibility ? capitalize(sp.visibility) : null);
     setText('up-last', s.upload.lastSentAt ? formatTime(s.upload.lastSentAt) : null);
     setText('up-waiting', s.waiting.trips);
     setText('up-pending', s.upload.pending + (s.upload.retryInS > 0 && s.upload.pending ? ` (retry in ${s.upload.retryInS}s)` : ''));
+    renderUploadProgress(s);
 
     // History
     const lt = s.lastTrip;
@@ -236,6 +243,30 @@
     setText('tot-saved', s.totals.tripsSaved);
     setText('tot-discarded', s.totals.tripsDiscarded);
     setText('tot-points', s.totals.pointsSent);
+  }
+
+  /**
+   * Upload progress of an imported trip, in the Import card, from
+   * state.uploading. Hidden when nothing is uploading or the trip uploading is
+   * not an import (an offline backlog trip); the Last trip line takes over
+   * once it is saved.
+   */
+  function renderUploadProgress(s) {
+    const u = s.uploading;
+    const box = $('upload-progress');
+    if (!u || u.source !== 'import') { box.hidden = true; return; }
+    const pct = u.total > 0 ? Math.floor(u.sent * 100 / u.total) : 100;
+    $('upload-bar').value = pct;
+    const parts = [u.savingNext
+      ? 'All points sent; saving the trip on SeaPeople'
+      : `Uploading trip: ${u.sent.toLocaleString()} of ${u.total.toLocaleString()} points (${pct}%)`];
+    if (u.waitingS > 0) {
+      parts.push(u.rateLimited ? `waiting for SeaPeople's rate limit (${u.waitingS} s)` : `waiting for SeaPeople (${u.waitingS} s)`);
+    }
+    const more = s.waiting.trips - 1;
+    if (more > 0) parts.push(`${more} more trip${more === 1 ? '' : 's'} waiting`);
+    $('upload-text').textContent = parts.join(' · ');
+    box.hidden = false;
   }
 
   /** Held positions from a trip that ended outside the plugin. */
@@ -441,9 +472,17 @@
     });
   }
 
-  // --- GPX import ------------------------------------------------------------------
+  // --- Import (GPX file or Signal K tracks) -------------------------------------------
 
-  let importPoints = null;         // track points read from the chosen file
+  // What Import sends once a file was read or a tracks window previewed:
+  // { path, body }, or null.
+  let importRequest = null;
+  // The "Signal K tracks" <option>, detached while no Track API provider is
+  // reported (an <option hidden> is still selectable in some browsers).
+  let tracksOption = null;
+  // No imports while a trip is being recorded (renderImportBlocked).
+  let importBlocked = false;
+  const IMPORT_CONTROLS = ['import-source', 'import-file', 'import-from', 'import-to', 'import-preview', 'import-visibility', 'import-btn'];
 
   /**
    * Every <trkpt> of every <trk>/<trkseg> as one trip (waypoints and routes are
@@ -490,10 +529,78 @@
     el.classList.toggle('errors', !!isError);
   }
 
-  async function onImportFile() {
-    importPoints = null;
+  /** Forget a read file or previewed window: Import waits for a new one. */
+  function resetImport() {
+    importRequest = null;
     $('import-btn').disabled = true;
     showImport('import-result', null);
+  }
+
+  /**
+   * Offer "Signal K tracks" only while the plugin reports a Track API provider
+   * (state.tracksAvailable === true). Without it the card is GPX-only and the
+   * From row is hidden; a user in tracks mode is moved back to GPX.
+   */
+  function renderImportSource(s) {
+    const available = s.tracksAvailable === true;
+    const select = $('import-source');
+    const shown = tracksOption.parentNode === select;
+    if (available && !shown) {
+      // A detached option keeps `selected`; re-adding it must not switch modes.
+      const value = select.value;
+      select.appendChild(tracksOption);
+      select.value = value;
+    }
+    if (!available && shown) {
+      const wasTracks = select.value === 'tracks';
+      tracksOption.remove();
+      if (wasTracks) {
+        select.value = 'gpx';
+        onImportSource();
+      }
+    }
+    $('import-source-row').hidden = !available;
+    $('import-tracks-intro').hidden = !available;
+  }
+
+  /**
+   * No imports while a trip is being recorded: the plugin refuses them too
+   * (409 trip_in_progress). Uses state.trip, the open trip, which is the check
+   * the plugin makes (phase would say other_device over an open trip). Acts
+   * only when that changes, so a render during a request never re-enables a
+   * button the request disabled. Blocking drops a chosen file or preview (pick
+   * again afterwards) and keeps the last result line, such as the refusal;
+   * unblocking clears it, since it no longer applies.
+   */
+  function renderImportBlocked(s) {
+    const blocked = !!s.trip;
+    if (blocked === importBlocked) return;
+    importBlocked = blocked;
+    $('import-blocked').hidden = !blocked;
+    if (blocked) {
+      importRequest = null;
+      $('import-file').value = '';
+      showImport('import-summary', null);
+      showImport('import-tracks-summary', null);
+    } else {
+      showImport('import-result', null);
+    }
+    for (const id of IMPORT_CONTROLS) $(id).disabled = blocked;
+    $('import-btn').disabled = true; // nothing chosen yet either way
+  }
+
+  function onImportSource() {
+    const tracks = $('import-source').value === 'tracks';
+    $('import-gpx').hidden = tracks;
+    $('import-tracks').hidden = !tracks;
+    $('import-file').value = '';
+    showImport('import-summary', null);
+    showImport('import-tracks-summary', null);
+    resetImport();
+  }
+
+  async function onImportFile() {
+    resetImport();
     const file = $('import-file').files[0];
     if (!file) { showImport('import-summary', null); return; }
     let points;
@@ -512,32 +619,61 @@
     }
     const first = new Date(times.reduce((a, b) => Math.min(a, b))).toISOString();
     const last = new Date(times.reduce((a, b) => Math.max(a, b))).toISOString();
+    if (importBlocked) return; // a trip started while the file was read
     showImport('import-summary', `${points.length} track points · ${formatDateTime(first)} – ${formatDateTime(last)}`);
-    importPoints = points;
+    importRequest = { path: '/trip/import', body: { points } };
+    $('import-btn').disabled = false;
+  }
+
+  /** The datetime-local inputs (local time) as UTC ISO strings, or null. */
+  function tracksWindow() {
+    const from = new Date($('import-from').value);
+    const to = new Date($('import-to').value);
+    if (!$('import-from').value || !$('import-to').value || Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return null;
+    return { from: from.toISOString(), to: to.toISOString() };
+  }
+
+  async function onTracksPreview() {
+    resetImport();
+    const w = tracksWindow();
+    if (!w) { showImport('import-tracks-summary', 'Pick a start and an end time.', true); return; }
+    $('import-preview').disabled = true;
+    showImport('import-tracks-summary', 'Reading the tracks plugin…');
+    const r = await api('POST', '/tracks/preview', w);
+    if (importBlocked) { showImport('import-tracks-summary', null); return; } // a trip started meanwhile
+    $('import-preview').disabled = false;
+    if (!r.ok) { showImport('import-tracks-summary', failureText(r), true); return; }
+    const d = r.data;
+    const thinned = d.originalPoints > d.points ? ` (thinned from ${d.originalPoints})` : '';
+    showImport('import-tracks-summary', `${d.points} positions${thinned} · ${formatDateTime(d.first)} – ${formatDateTime(d.last)} · ${d.distanceNm.toFixed(1)} nm`);
+    importRequest = { path: '/trip/import-tracks', body: w };
     $('import-btn').disabled = false;
   }
 
   async function onImport() {
-    if (!importPoints) return;
+    if (!importRequest) return;
     const visibility = $('import-visibility').value;
     $('import-btn').disabled = true;
     showImport('import-result', 'Importing…');
-    const r = await api('POST', '/trip/import', { points: importPoints, visibility });
+    const r = await api('POST', importRequest.path, { ...importRequest.body, visibility });
     if (!r.ok) {
       showImport('import-result', failureText(r), true);
-      $('import-btn').disabled = false;
+      $('import-btn').disabled = importBlocked;
+      if (r.data.state) { state = r.data.state; render(); } // e.g. trip_in_progress: block now
       return;
     }
-    importPoints = null;
+    importRequest = null;
     $('import-file').value = '';
     showImport('import-summary', null);
+    showImport('import-tracks-summary', null);
     showImport('import-result', importResultText(r.data, visibility));
     if (r.data.state) { state = r.data.state; render(); }
     refresh();
   }
 
   function importResultText(d, visibility) {
-    const what = `Imported ${d.points} points.`;
+    const thinned = d.originalPoints > d.points ? ` (thinned from ${d.originalPoints})` : '';
+    const what = `Imported ${d.points} points${thinned}.`;
     const s = d.state;
     if (!d.queued) {
       const lt = s && s.lastTrip;
@@ -545,14 +681,21 @@
         ? `${what} Last trip: ${OUTCOMES[lt.outcome] || lt.outcome}.`
         : `${what} Saved to your SeaPeople logbook (${capitalize(visibility)}).`;
     }
-    if (d.phase === 'in_trip') return `${what} It uploads and is saved after the trip in progress has ended.`;
     if (d.phase === 'other_device') return `${what} It uploads and is saved once the other device stops tracking.`;
-    if (s && s.seapeople.online) return `${what} Uploading — it is saved once every point has been sent.`;
+    if (s && s.seapeople.online) return `${what} Uploading.`;
     return `${what} It is kept on board and saved when SeaPeople is reachable.`;
   }
 
   function bindImport() {
+    tracksOption = $('import-source').querySelector('option[value="tracks"]');
+    tracksOption.remove(); // until the first state says a provider is there
+    $('import-source').addEventListener('change', onImportSource);
     $('import-file').addEventListener('change', onImportFile);
+    // A changed window needs a new preview before it can be imported.
+    for (const id of ['import-from', 'import-to']) {
+      $(id).addEventListener('change', () => { resetImport(); showImport('import-tracks-summary', null); });
+    }
+    $('import-preview').addEventListener('click', onTracksPreview);
     $('import-btn').addEventListener('click', onImport);
   }
 
