@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Import a trip from a GPX file: pick the file under **Import a trip** and choose who can see it (Private unless you change it). The trip is saved to your SeaPeople logbook on the day it was sailed, using the times in the file.
+- Import a trip from the Signal K tracks plugin: pick a start and end time (up to 7 days), preview what was recorded, and import it. Long passages are thinned evenly over time to 10,000 points. This option only appears when the tracks plugin is installed and enabled.
+
+
 ## 0.4.0
 
 - Uses the official SeaPeople app icon in place of auto generated icon.
