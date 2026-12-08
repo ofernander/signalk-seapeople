@@ -441,7 +441,126 @@
     });
   }
 
+  // --- GPX import ------------------------------------------------------------------
+
+  let importPoints = null;         // track points read from the chosen file
+
+  /**
+   * Every <trkpt> of every <trk>/<trkseg> as one trip (waypoints and routes are
+   * ignored), as { t, lat, lon, sog?, cog? }. Speed (m/s) and course (degrees
+   * true) come from any element named speed/course inside the point: GPX 1.0
+   * has them as children, GPX 1.1 files carry them in extensions such as
+   * gpxtpx:speed. The plugin checks everything again and derives what's missing.
+   */
+  function parseGpx(text) {
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) throw new Error('This file is not valid XML.');
+    if (doc.documentElement.localName !== 'gpx') throw new Error('This is not a GPX file.');
+    const points = [];
+    for (const pt of doc.getElementsByTagNameNS('*', 'trkpt')) {
+      const time = Array.from(pt.children).find((c) => c.localName === 'time');
+      const p = { t: time ? time.textContent.trim() : null, lat: parseFloat(pt.getAttribute('lat')), lon: parseFloat(pt.getAttribute('lon')) };
+      const sog = numberIn(pt, 'speed');
+      const cog = numberIn(pt, 'course');
+      if (sog !== null) p.sog = sog;
+      if (cog !== null) p.cog = cog;
+      points.push(p);
+    }
+    return points;
+  }
+
+  /** Number in the first descendant element with this local name, or null. */
+  function numberIn(el, name) {
+    const found = el.getElementsByTagNameNS('*', name)[0];
+    if (!found) return null;
+    const n = parseFloat(found.textContent);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /** GPX time -> ms. GPX times are UTC, so one with no zone is read as UTC (as the plugin does). */
+  function gpxTimeMs(t) {
+    if (!t) return NaN;
+    return Date.parse(/(Z|[+-]\d{2}:\d{2})$/i.test(t) ? t : `${t}Z`);
+  }
+
+  function showImport(id, text, isError) {
+    const el = $(id);
+    el.hidden = !text;
+    el.textContent = text || '';
+    el.classList.toggle('errors', !!isError);
+  }
+
+  async function onImportFile() {
+    importPoints = null;
+    $('import-btn').disabled = true;
+    showImport('import-result', null);
+    const file = $('import-file').files[0];
+    if (!file) { showImport('import-summary', null); return; }
+    let points;
+    try {
+      points = parseGpx(await file.text());
+    } catch (e) {
+      showImport('import-summary', e.message, true);
+      return;
+    }
+    if (points.length === 0) { showImport('import-summary', 'This file has no track points.', true); return; }
+    const times = points.map((p) => gpxTimeMs(p.t)).filter(Number.isFinite);
+    const untimed = points.length - times.length;
+    if (untimed > 0) {
+      showImport('import-summary', `${untimed} of ${points.length} track points have no time, so this file can't be imported.`, true);
+      return;
+    }
+    const first = new Date(times.reduce((a, b) => Math.min(a, b))).toISOString();
+    const last = new Date(times.reduce((a, b) => Math.max(a, b))).toISOString();
+    showImport('import-summary', `${points.length} track points · ${formatDateTime(first)} – ${formatDateTime(last)}`);
+    importPoints = points;
+    $('import-btn').disabled = false;
+  }
+
+  async function onImport() {
+    if (!importPoints) return;
+    const visibility = $('import-visibility').value;
+    $('import-btn').disabled = true;
+    showImport('import-result', 'Importing…');
+    const r = await api('POST', '/trip/import', { points: importPoints, visibility });
+    if (!r.ok) {
+      showImport('import-result', failureText(r), true);
+      $('import-btn').disabled = false;
+      return;
+    }
+    importPoints = null;
+    $('import-file').value = '';
+    showImport('import-summary', null);
+    showImport('import-result', importResultText(r.data, visibility));
+    if (r.data.state) { state = r.data.state; render(); }
+    refresh();
+  }
+
+  function importResultText(d, visibility) {
+    const what = `Imported ${d.points} points.`;
+    const s = d.state;
+    if (!d.queued) {
+      const lt = s && s.lastTrip;
+      return lt && lt.outcome !== 'saved'
+        ? `${what} Last trip: ${OUTCOMES[lt.outcome] || lt.outcome}.`
+        : `${what} Saved to your SeaPeople logbook (${capitalize(visibility)}).`;
+    }
+    if (d.phase === 'in_trip') return `${what} It uploads and is saved after the trip in progress has ended.`;
+    if (d.phase === 'other_device') return `${what} It uploads and is saved once the other device stops tracking.`;
+    if (s && s.seapeople.online) return `${what} Uploading — it is saved once every point has been sent.`;
+    return `${what} It is kept on board and saved when SeaPeople is reachable.`;
+  }
+
+  function bindImport() {
+    $('import-file').addEventListener('change', onImportFile);
+    $('import-btn').addEventListener('click', onImport);
+  }
+
   // --- Formatting ---------------------------------------------------------------
+
+  function formatDateTime(iso) {
+    return new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
 
   function formatTime(iso) {
     const d = new Date(iso);
@@ -469,6 +588,7 @@
   buildForm();
   bindControls();
   bindForm();
+  bindImport();
   refresh();
   startPolling();
 })();

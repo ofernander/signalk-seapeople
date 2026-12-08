@@ -42,6 +42,7 @@ function fakeSync(over = {}) {
     stopTrip: async (args) => { calls.push(['stop', args]); return { ok: true, phase: 'idle' }; },
     saveHeld: async (args) => { calls.push(['saveHeld', args]); return { ok: true, phase: 'idle' }; },
     discardHeld: async () => { calls.push(['discardHeld']); return { ok: true, phase: 'idle' }; },
+    importTrip: async (args) => { calls.push(['import', args]); return { ok: true, phase: 'idle', queued: false, tripId: 7, points: args.points.length }; },
     ...over
   };
 }
@@ -68,6 +69,7 @@ test('access levels: state readonly, trip and auto readwrite, settings admin', (
   assert.equal(routes['GET /api/state'].level, 'readonly');
   assert.equal(routes['POST /api/trip/start'].level, 'readwrite');
   assert.equal(routes['POST /api/trip/stop'].level, 'readwrite');
+  assert.equal(routes['POST /api/trip/import'].level, 'readwrite');
   assert.equal(routes['PUT /api/auto'].level, 'readwrite');
   assert.equal(routes['POST /api/review/save'].level, 'readwrite');
   assert.equal(routes['POST /api/review/discard'].level, 'readwrite');
@@ -279,5 +281,103 @@ test('POST /api/trip/stop passes on queued when the trip waits on board', async 
   const res = await call('POST /api/trip/stop', { save: true });
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.queued, true);
+  cleanup();
+});
+
+// --- Import -----------------------------------------------------------------------
+
+const { MAX_POINTS } = require('../plugin/lib/gpximport');
+const iso = (ms) => new Date(ms).toISOString();
+const T0 = Date.parse('2026-06-01T10:00:00.000Z');
+const TRACK = [
+  { t: iso(T0), lat: 0, lon: 0 },
+  { t: iso(T0 + 600_000), lat: 0, lon: 1 / 60 }
+];
+
+test('POST /api/trip/import passes the checked track to sync, Private by default', async () => {
+  const { call, sync, cleanup } = setup();
+  const res = await call('POST /api/trip/import', { points: TRACK });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.queued, false);
+  assert.equal(res.body.tripId, 7);
+  assert.equal(res.body.points, 2);
+  assert.deepEqual(res.body.state, { phase: 'idle', settings: res.body.state.settings });
+  const [[name, args]] = sync.calls;
+  assert.equal(name, 'import');
+  assert.equal(args.visibility, 'private', 'Private, not the settings default (everyone)');
+  assert.equal(args.firstMs, T0);
+  assert.equal(args.lastMs, T0 + 600_000);
+  assert.ok(args.distanceM > 1800);
+  assert.equal(args.points.length, 2);
+  assert.ok(args.points.every((p) => typeof p.sog === 'number' && typeof p.cog === 'number'), 'sog/cog derived');
+  cleanup();
+});
+
+test('POST /api/trip/import uses the chosen visibility and passes on queued', async () => {
+  const sync = fakeSync({ importTrip: async (args) => { sync.calls.push(['import', args]); return { ok: true, phase: 'in_trip', queued: true, tripId: 3, points: 2 }; } });
+  const { call, cleanup } = setup({ sync });
+  const res = await call('POST /api/trip/import', { points: TRACK, visibility: 'private' });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.queued, true);
+  assert.equal(res.body.phase, 'in_trip');
+  assert.equal(sync.calls[0][1].visibility, 'private');
+  cleanup();
+});
+
+test('POST /api/trip/import rejects a bad body, a bad visibility and a bad track', async () => {
+  const { call, sync, cleanup } = setup();
+  const noPoints = await call('POST /api/trip/import', {});
+  assert.equal(noPoints.statusCode, 400);
+  assert.equal(noPoints.body.error, 'invalid_body');
+  assert.equal((await call('POST /api/trip/import', { points: 'x' })).statusCode, 400);
+  const badVis = await call('POST /api/trip/import', { points: TRACK, visibility: 'public' });
+  assert.equal(badVis.statusCode, 400);
+  assert.match(badVis.body.message, /visibility must be one of/);
+  const untimed = await call('POST /api/trip/import', { points: [TRACK[0], { lat: 0, lon: 1 }] });
+  assert.equal(untimed.statusCode, 400);
+  assert.equal(untimed.body.error, 'invalid_gpx');
+  assert.match(untimed.body.message, /no valid time/);
+  assert.equal(sync.calls.length, 0);
+  cleanup();
+});
+
+test('POST /api/trip/import refuses too many points even in a body the server parsed', async () => {
+  const { call, sync, cleanup } = setup();
+  const points = Array.from({ length: MAX_POINTS + 1 }, (_, i) => ({ t: iso(T0 + i * 1000), lat: 0, lon: i * 1e-5 }));
+  const res = await call('POST /api/trip/import', { points });
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.message, /at most/);
+  assert.equal(sync.calls.length, 0);
+  cleanup();
+});
+
+/** Call a route with an unparsed body stream, as when nothing parsed it upstream. */
+async function callRaw(routes, key, text) {
+  const res = fakeRes();
+  await routes[key].handler(streamReq(text), res);
+  return res;
+}
+
+test('the larger body limit applies to the import route only', async () => {
+  const { routes, sync, cleanup } = setup();
+  // ~100 KB: over the 16 KB default, well under the import limit.
+  const pad = 'x'.repeat(100 * 1024);
+  const importRes = await callRaw(routes, 'POST /api/trip/import', JSON.stringify({ points: TRACK, pad }));
+  assert.equal(importRes.statusCode, 200);
+  assert.equal(sync.calls.length, 1);
+  const stopRes = await callRaw(routes, 'POST /api/trip/stop', JSON.stringify({ save: true, pad }));
+  assert.equal(stopRes.statusCode, 400);
+  assert.match(stopRes.body.message, /too large/);
+  cleanup();
+});
+
+test('an import body over its limit is refused', async () => {
+  const { routes, sync, cleanup } = setup();
+  const big = JSON.stringify({ points: TRACK, pad: 'x'.repeat(MAX_POINTS * 200) });
+  const res = await callRaw(routes, 'POST /api/trip/import', big);
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.message, /too large/);
+  assert.equal(sync.calls.length, 0);
   cleanup();
 });

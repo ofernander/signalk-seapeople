@@ -103,6 +103,28 @@
       </div>
     </section>
 
+    <details class="card settings import">
+      <summary><h2>Import a trip</h2></summary>
+      <p class="detail">Add a trip from a GPX track file to your SeaPeople logbook. It is dated by the times in the file.</p>
+      <div class="field">
+        <label for="import-file">GPX file</label>
+        <input id="import-file" type="file" accept=".gpx,application/gpx+xml">
+        <div id="import-summary" class="hint" hidden></div>
+      </div>
+      <div class="field">
+        <label for="import-visibility">Visibility</label>
+        <select id="import-visibility">
+          <option value="private">Private</option>
+          <option value="following">Following</option>
+          <option value="everyone">Everyone</option>
+        </select>
+      </div>
+      <p id="import-result" class="detail" hidden></p>
+      <div class="form-actions">
+        <button id="import-btn" class="btn primary" type="button" disabled>Import</button>
+      </div>
+    </details>
+
     <details class="card settings">
       <summary><h2>Settings</h2></summary>
       <form id="settings-form" novalidate>

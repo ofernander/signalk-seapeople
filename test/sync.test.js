@@ -947,3 +947,144 @@ test('GPS feed stops mid-trip: trip stays open, nothing recorded, resumes on a f
   await advance(5000, MOVING);
   assert.equal(storage.countPending(open.id), before + 1, 'first fresh fix recorded straight away');
 });
+
+// --- GPX import ------------------------------------------------------------------
+
+const { prepareImport } = require('../plugin/lib/gpximport');
+
+/** A checked import of n points one minute apart, heading east, sailed in June. */
+function imported(n = 3) {
+  const t0 = Date.parse('2026-06-01T10:00:00.000Z');
+  const raw = Array.from({ length: n }, (_, i) => ({ t: new Date(t0 + i * MIN).toISOString(), lat: 0, lon: i / 60 }));
+  const r = prepareImport(raw, Date.parse('2026-12-07T12:00:00.000Z'));
+  assert.ok(r.ok);
+  return r;
+}
+
+test('import stores a closed trip that is uploaded and saved with the chosen visibility', async () => {
+  const { sync, client, storage } = makeSync({ read: null });
+  await sync.tick();
+  const imp = imported(3);
+  const r = await sync.importTrip({ ...imp, visibility: 'following' });
+  assert.equal(r.ok, true);
+  assert.equal(r.phase, 'idle');
+  assert.equal(r.queued, false);
+  assert.equal(r.points, 3);
+  assert.equal(typeof r.tripId, 'number');
+  assert.equal(storage.getTrip(r.tripId), null, 'saved and removed from the local log');
+
+  const order = client.calls.filter((c) => ['start', 'uploadPositions', 'stop'].includes(c.method)).map((c) => c.method);
+  assert.deepEqual(order, ['start', 'uploadPositions', 'stop']);
+  const sent = client.called('uploadPositions')[0].arg;
+  assert.deepEqual(sent.map((p) => p.t), imp.points.map((p) => p.t), "the file's own times");
+  assert.ok(sent.every((p) => !('id' in p) && p.sog > 3 && Math.abs(p.cog - 90) < 1e-6), 'derived sog/cog sent');
+  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'following' });
+
+  const lt = sync.getState().lastTrip;
+  assert.equal(lt.outcome, 'saved');
+  assert.equal(lt.visibility, 'following');
+  assert.equal(lt.endedAt, imp.points.at(-1).t, 'dated by its last point');
+  assert.equal(lt.pointsSent, 3);
+  assert.equal(lt.distanceNm, Math.round(imp.distanceM / 1852 * 10) / 10);
+  assert.equal(sync.getState().totals.tripsSaved, 1);
+});
+
+test('an import is stored with its fields before anything is sent', async () => {
+  const { sync, storage, client } = makeSync({ read: null, script: { status: [OFFLINE] } });
+  await sync.tick();
+  const imp = imported(4);
+  const r = await sync.importTrip({ ...imp, visibility: 'private' });
+  assert.equal(r.queued, true);
+  const trip = storage.getTrip(r.tripId);
+  assert.equal(trip.source, 'import');
+  assert.equal(trip.since, imp.firstMs);
+  assert.equal(trip.endedAt, imp.lastMs);
+  assert.equal(trip.lastPointAt, imp.lastMs);
+  assert.equal(trip.save, true);
+  assert.equal(trip.manual, true);
+  assert.equal(trip.visibility, 'private');
+  assert.equal(trip.distanceM, imp.distanceM);
+  assert.equal(storage.countPending(r.tripId), 4);
+  assert.equal(client.called('start').length, 0);
+  assert.equal(sync.getState().waiting.trips, 1);
+  assert.equal(sync.getState().trip, null, 'an import is never the open trip');
+});
+
+test('an import made during a trip waits until that trip has been saved', async () => {
+  const { sync, client, storage, advance } = makeSync();
+  await sync.tick();
+  await sync.startTrip();
+  await advance(MIN);
+  const imp = imported(3);
+  const r = await sync.importTrip({ ...imp, visibility: 'everyone' });
+  assert.equal(r.queued, true);
+  assert.equal(r.phase, 'in_trip');
+  assert.equal(client.called('stop').length, 0);
+  const importTimes = new Set(imp.points.map((p) => p.t));
+  assert.ok(uploads(client).flat().every((t) => !importTimes.has(t)), 'nothing of the import sent during the live trip');
+  assert.equal(storage.countPending(r.tripId), 3);
+
+  await sync.stopTrip({ save: true, visibility: 'private' });   // live trip saved
+  await advance(5_000);                                          // then the import
+  assert.deepEqual(client.called('stop').map((c) => c.arg.visibility), ['private', 'everyone']);
+  assert.deepEqual(uploads(client).at(-1), imp.points.map((p) => p.t));
+  assert.equal(storage.getTrip(r.tripId), null);
+  assert.equal(sync.getState().lastTrip.outcome, 'saved');
+});
+
+test('an import while another device tracks waits, then is saved once it is free', async () => {
+  const { sync, client, storage, advance } = makeSync({ read: null, script: { status: [OTHER] } });
+  await sync.tick();
+  assert.equal(sync.phase, 'other_device');
+  const r = await sync.importTrip({ ...imported(3), visibility: 'following' });
+  assert.equal(r.ok, true);
+  assert.equal(r.queued, true);
+  assert.equal(r.phase, 'other_device');
+  assert.equal(client.called('start').length, 0);
+  assert.equal(storage.countPending(r.tripId), 3, 'kept with its points');
+  assert.equal(storage.countHeld(), 0, 'a stopped trip is not sent to review');
+
+  client.queues.status = [IDLE];
+  await advance(MIN);
+  assert.equal(sync.phase, 'idle');
+  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'following' });
+  assert.equal(storage.getTrip(r.tripId), null);
+});
+
+test('a large import is sent in batches within one session', async () => {
+  const { sync, client } = makeSync({ read: null, options: { batchLimit: 500 } });
+  await sync.tick();
+  const r = await sync.importTrip({ ...imported(1200), visibility: 'private' });
+  assert.equal(r.queued, false);
+  assert.deepEqual(uploads(client).map((b) => b.length), [500, 500, 200]);
+  assert.equal(client.called('start').length, 1);
+  assert.equal(client.called('stop').length, 1);
+});
+
+test('with offline storage off, an import that cannot start is kept, then saved once back online', async () => {
+  const { sync, client, storage, advance } = makeSync({ read: null, settings: { offlineBuffer: false } });
+  await sync.tick();                                   // SeaPeople answered once
+  client.setAll(OFFLINE);                              // then unreachable (status 0)
+  const r = await sync.importTrip({ ...imported(3), visibility: 'private' });
+  assert.equal(r.queued, true);
+  assert.equal(sync.getState().seapeople.online, false);
+  assert.equal(client.called('start').length, 1, 'the drop path was reached');
+  assert.equal(storage.countPending(r.tripId), 3, 'points kept');
+  assert.ok(storage.getTrip(r.tripId), 'trip still queued');
+
+  client.online();
+  await advance(MIN);
+  assert.deepEqual(client.called('stop')[0].arg, { save: true, visibility: 'private' });
+  assert.equal(uploads(client).flat().length, 3);
+  assert.equal(storage.getTrip(r.tripId), null);
+});
+
+test('with offline storage off, an import whose upload fails is kept', async () => {
+  const { sync, client, storage } = makeSync({ read: null, settings: { offlineBuffer: false }, script: { uploadPositions: [OFFLINE] } });
+  await sync.tick();
+  const r = await sync.importTrip({ ...imported(3), visibility: 'private' });
+  assert.equal(client.called('uploadPositions').length, 1, 'the drop path was reached');
+  assert.equal(sync.getState().seapeople.online, false);
+  assert.equal(storage.countPending(r.tripId), 3);
+  assert.equal(r.queued, true);
+});

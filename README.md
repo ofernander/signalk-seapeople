@@ -56,6 +56,14 @@ You can use both: Start and Stop always work, even with Auto on. After you stop 
 ### Needs review
 If a trip is ended in the SeaPeople app, or another device takes over tracking, before all positions were sent, the plugin keeps them and shows a **Needs review** card. Choose **Save** to send them as a trip, or **Discard**.
 
+### Import a trip
+Under **Import a trip**, pick a GPX track file, choose who can see it (**Private** unless you change it) and press **Import**. The trip is saved to your SeaPeople logbook on the day it was sailed.
+- GPX only. All track segments in the file become one trip; waypoints and routes are ignored. Every track point needs a time, and a file can have up to 10,000 points.
+- Speed and course are taken from the file when it has them, otherwise worked out from the track.
+- If a trip is in progress, the import waits and is uploaded once that trip has ended and been saved. With no internet it waits on board like any other trip.
+- An import is kept until it has been uploaded, even with **Store positions while offline** turned off.
+- To be verified: importing moves your SeaPeople map pin to the imported trip's positions, since every upload refreshes the pin.
+
 ## Settings
 Settings are in the webapp, under **Settings**. Changing them needs a SignalK admin login; crew logins can still start and stop trips and turn Auto on or off.
 

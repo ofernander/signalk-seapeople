@@ -5,6 +5,7 @@
  *   GET  /api/state       readonly   trip, position, upload stats, settings
  *   POST /api/trip/start  readwrite  start a trip now
  *   POST /api/trip/stop   readwrite  { save: boolean, visibility? }
+ *   POST /api/trip/import readwrite  { points: [{ t, lat, lon, sog?, cog? }], visibility? }
  *   PUT  /api/auto        readwrite  { auto: boolean }
  *   POST /api/review/save    readwrite  { visibility? } held points -> new trip
  *   POST /api/review/discard readwrite  drop held points
@@ -20,8 +21,11 @@
  * request time via getContext() and answer 503 while the plugin is not running.
  */
 const { VISIBILITIES } = require('./settings');
+const { prepareImport, MAX_POINTS } = require('./gpximport');
 
 const MAX_BODY_BYTES = 16 * 1024;
+// A GPX import carries up to MAX_POINTS points of roughly 100–200 bytes of JSON each.
+const IMPORT_MAX_BODY_BYTES = MAX_POINTS * 200;
 
 /**
  * @param {object} router      SignalK plugin router (Express)
@@ -63,6 +67,23 @@ function registerRoutes(router, getContext) {
     // queued: no SeaPeople right now — the trip waits on board and is saved later.
     return [200, { ok: true, phase: r.phase, queued: !!r.queued, state }];
   }, { body: true }));
+
+  at('readwrite').post('/api/trip/import', handler(getContext, async ({ sync, settings }, body) => {
+    if (!Array.isArray(body.points)) {
+      return [400, { error: 'invalid_body', message: 'points must be an array' }];
+    }
+    if (body.visibility !== undefined && !VISIBILITIES.includes(body.visibility)) {
+      return [400, { error: 'invalid_body', message: `visibility must be one of ${VISIBILITIES.join(', ')}` }];
+    }
+    const prepared = prepareImport(body.points, Date.now());
+    if (!prepared.ok) return [400, { error: prepared.error, message: prepared.message }];
+    const { points, distanceM, firstMs, lastMs } = prepared;
+    // Private unless chosen: an old trip must not be published by accident.
+    const visibility = body.visibility || 'private';
+    const r = await sync.importTrip({ points, distanceM, firstMs, lastMs, visibility });
+    // queued: waiting behind a trip in progress, another device, or no SeaPeople.
+    return [200, { ok: true, phase: r.phase, queued: !!r.queued, tripId: r.tripId, points: r.points, state: snapshot(sync, settings) }];
+  }, { body: true, maxBytes: IMPORT_MAX_BODY_BYTES }));
 
   at('readwrite').put('/api/auto', handler(getContext, async ({ sync, settings }, body) => {
     if (typeof body.auto !== 'boolean') {
@@ -113,7 +134,7 @@ function snapshot(sync, settings) {
  * Wrap a route: resolve the running plugin, parse the JSON body when asked,
  * and turn [status, json] (or a thrown error) into a response.
  */
-function handler(getContext, fn, { body: wantsBody = false } = {}) {
+function handler(getContext, fn, { body: wantsBody = false, maxBytes = MAX_BODY_BYTES } = {}) {
   return async (req, res) => {
     try {
       const ctx = getContext();
@@ -123,7 +144,7 @@ function handler(getContext, fn, { body: wantsBody = false } = {}) {
       let body = {};
       if (wantsBody) {
         try {
-          body = await readJson(req);
+          body = await readJson(req, maxBytes);
         } catch (error) {
           return send(res, 400, { error: 'invalid_body', message: error.message });
         }
@@ -142,13 +163,16 @@ function send(res, status, json) {
 
 /**
  * The request's JSON body as an object. Uses req.body when the server already
- * parsed it; otherwise reads the stream (whether SignalK parses JSON for plugin
- * routes is not documented, so both are handled).
+ * parsed it; otherwise reads the stream, up to maxBytes. signalk-server runs
+ * body-parser's json() (limit FILEUPLOADSIZELIMIT, default 10mb) on the whole
+ * app before mounting plugin routers (src/index.ts, src/interfaces/plugins.ts),
+ * so JSON requests normally arrive parsed and maxBytes applies only to bodies
+ * it left unparsed.
  */
-async function readJson(req) {
+async function readJson(req, maxBytes = MAX_BODY_BYTES) {
   let value = req.body;
   if (value === undefined || (Buffer.isBuffer(value))) {
-    const raw = Buffer.isBuffer(value) ? value : await readStream(req);
+    const raw = Buffer.isBuffer(value) ? value : await readStream(req, maxBytes);
     const text = raw.toString('utf8').trim();
     if (text === '') return {};
     try {
@@ -169,13 +193,13 @@ async function readJson(req) {
   return value;
 }
 
-function readStream(req) {
+function readStream(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         reject(new Error('Body too large'));
         req.destroy();
         return;

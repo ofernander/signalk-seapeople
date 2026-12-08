@@ -32,3 +32,24 @@ test('one minute of latitude is about one nautical mile', () => {
   const m = haversineMeters(0, 0, 1 / 60, 0);
   assert.ok(Math.abs(m - METERS_PER_NM) < 5, `got ${m}`);
 });
+
+// --- bearingDegrees ----------------------------------------------------------
+
+const { bearingDegrees } = require('../plugin/lib/distance');
+const near = (a, b) => Math.abs(a - b) < 1e-9;
+
+test('bearing: due north, east, south and west', () => {
+  assert.ok(near(bearingDegrees(0, 0, 1, 0), 0));
+  assert.ok(near(bearingDegrees(0, 0, 0, 1), 90));
+  assert.ok(near(bearingDegrees(0, 0, -1, 0), 180));
+  assert.ok(near(bearingDegrees(0, 0, 0, -1), 270));
+});
+
+test('bearing: just west of north wraps to under 360, never negative', () => {
+  const b = bearingDegrees(0, 0, 1, -0.001);
+  assert.ok(b > 359.9 && b < 360, `got ${b}`);
+});
+
+test('bearing: east across the antimeridian is 90, not 270', () => {
+  assert.ok(near(bearingDegrees(0, 179.5, 0, -179.5), 90));
+});

@@ -243,6 +243,32 @@ class Sync {
     });
   }
 
+  /**
+   * Store an imported track (gpximport.prepareImport output) as a stopped
+   * trip to save, dated by its own points. It is uploaded and saved in turn
+   * like any other: trips go oldest first, so with a trip in progress it waits
+   * until that trip has ended and been saved (`queued: true`).
+   * @param {{ points: Array, distanceM: number, firstMs: number, lastMs: number, visibility?: string }} opts
+   * @returns {Promise<{ ok: boolean, phase: string, queued: boolean, tripId: number, points: number }>}
+   */
+  importTrip({ points, distanceM, firstMs, lastMs, visibility }) {
+    return this.exclusive(async () => {
+      const id = this.storage.tx(() => {
+        const tripId = this.storage.createTrip({ since: firstMs, source: 'import' });
+        for (const p of points) this.storage.addPoint(p, tripId);
+        this.storage.updateTrip(tripId, {
+          endedAt: lastMs, save: true, visibility: visibility || 'private', manual: true, distanceM, lastPointAt: lastMs
+        });
+        return tripId;
+      });
+      this.app.debug(`[Sync] imported trip ${id}: ${points.length} point(s)`);
+      this.nextNetAt = 0;
+      await this.syncStep();
+      this.updateStatus();
+      return { ok: true, phase: this.phase, queued: !!this.storage.getTrip(id), tripId: id, points: points.length };
+    });
+  }
+
   /** Drop held points and close the review. */
   discardHeld() {
     return this.exclusive(async () => {
@@ -726,8 +752,12 @@ class Sync {
     return Math.min(this.options.batchLimit || 500, MAX_BATCH);
   }
 
-  /** With offline storage disabled, a trip's points that could not be sent are dropped. */
+  /**
+   * With offline storage disabled, a trip's points that could not be sent are
+   * dropped. Never an imported trip: that is a file the user chose to upload.
+   */
   maybeDropOnFailure(trip) {
+    if (trip.source === 'import') return;
     if (this.settings.get().offlineBuffer !== false || this.online !== false) return;
     if (this.storage.countPending(trip.id) === 0) return;
     this.app.debug('[Sync] offline storage disabled — dropping unsent points');
