@@ -186,7 +186,8 @@ h2 {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  /* min(): below 320 px of room the one column shrinks instead of overflowing. */
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
   gap: 14px;
   margin: 20px 0;
 }
@@ -223,7 +224,8 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 
 .field {
   display: grid;
-  grid-template-columns: 1fr auto;
+  /* minmax(0, …): a wide control (the file input) can shrink to fit a narrow card. */
+  grid-template-columns: 1fr minmax(0, auto);
   gap: 4px 12px;
   align-items: center;
   padding: 12px 0;
@@ -250,7 +252,7 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .import > .detail { margin-top: 10px; }
 .import #import-source { width: auto; }
 .import-blocked { color: var(--warn); }
-.field input[type="file"] { font: inherit; font-size: 0.9rem; color: var(--muted); max-width: 100%; }
+.field input[type="file"] { font: inherit; font-size: 0.9rem; color: var(--muted); width: 100%; min-width: 0; }
 .field input[type="datetime-local"] {
   font: inherit;
   padding: 8px 10px;
@@ -274,8 +276,11 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
   .tile { padding: 10px 12px 12px; }
   .tile .value { font-size: 1.45rem; }
   .tile .unit { font-size: 0.9rem; }
-  .controls { grid-template-columns: 1fr 1fr; }
-  .controls .toggle { grid-column: 1 / -1; justify-content: center; padding: 6px 0; }
+  /* Start | Stop | Auto stay on one row: tighter buttons, label under the switch. */
+  .controls { gap: 8px; }
+  .controls .btn { padding: 14px 10px; font-size: 1rem; white-space: nowrap; }
+  .controls .toggle { flex-direction: column; gap: 4px; padding: 0; }
+  .controls .toggle-label { font-size: 0.85rem; }
   .stop-choices { grid-template-columns: 1fr; }
   .card { padding: 16px 18px; }
 }
